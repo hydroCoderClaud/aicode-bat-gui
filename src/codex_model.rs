@@ -1533,6 +1533,12 @@ pub fn run_restore_snapshot(
     }
 
     let model = current_model(config_path).unwrap_or_default();
+
+    // 还原后同步桌面版的模型选择：否则 config 已回滚，界面仍显示旧模型/custom。
+    // 只改选择项，不整份覆盖 .codex-global-state.json（里面还有项目顺序等无关状态）。
+    let effort = current_effort(&target);
+    sync_composer_selection(&target, &model, &effort, &mut logger);
+
     let launch_ok = match codex::start_app(&app, &image, &mut logger) {
         Ok(()) => true,
         Err(e) => {
@@ -2134,6 +2140,64 @@ experimental_bearer_token = "sk-test"
         // 还原前应先把 DeepSeek 版本另存
         let all = list_snapshots(&root);
         assert_eq!(all.len(), 2, "还原前应另存一份当前配置");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_then_sync_updates_desktop_selection() {
+        let dir = temp_dir();
+        let cfg = dir.join("config.toml");
+        let state = dir.join(".codex-global-state.json");
+        std::fs::write(&cfg, RICH_CONFIG).unwrap();
+        std::fs::write(
+            &state,
+            r#"{"electron-owner-atoms:signed-out":{"composer-recent-model-configurations-v1":[{"model":"deepseek-flash","reasoningEffort":"none","serviceTier":null}]}}"#,
+        )
+        .unwrap();
+
+        let root = snapshot_root(&dir.join("backup"));
+        let meta = SnapshotMeta {
+            created: "t".into(),
+            from_model: "gpt-6.2-sol".into(),
+            from_provider: "acc".into(),
+            from_catalog: String::new(),
+            from_effort: String::new(),
+            to_effort: String::new(),
+            from_desktop_efforts: String::new(),
+            to_model: "deepseek-flash".into(),
+            to_provider: "deepseek".into(),
+            files: Vec::new(),
+            app_version: String::new(),
+        };
+        let mut sink = |_: String| {};
+        let snap = {
+            let mut logger = Logger::new(&mut sink);
+            backup_before_switch(&cfg, &root, &meta, &mut logger).unwrap()
+        };
+
+        // 模拟切到 DeepSeek
+        std::fs::write(&cfg, "model = \"deepseek-flash\"\nmodel_provider = \"deepseek\"\n").unwrap();
+
+        // 还原 + 同步界面选择
+        {
+            let mut logger = Logger::new(&mut sink);
+            restore_from_snapshot(&snap, &cfg, &root, &mut logger).unwrap();
+        }
+        let model = current_model(cfg.to_str().unwrap()).unwrap();
+        let effort = current_effort(&cfg);
+        {
+            let mut logger = Logger::new(&mut sink);
+            sync_composer_selection(&cfg, &model, &effort, &mut logger);
+        }
+
+        assert_eq!(model, "gpt-6.2-sol");
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+        let arr = v["electron-owner-atoms:signed-out"]["composer-recent-model-configurations-v1"]
+            .as_array()
+            .unwrap();
+        assert_eq!(arr[0]["model"], "gpt-6.2-sol", "还原后界面选择应同步为还原后的模型");
+        assert_ne!(arr[0]["reasoningEffort"], "none", "不应保留 DeepSeek 的 none");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

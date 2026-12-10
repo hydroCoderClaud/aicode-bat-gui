@@ -1913,14 +1913,18 @@ impl LauncherApp {
                                     .on_hover_text(info.path.display().to_string());
                                 }
                             } else {
-                                // ACC 不需要模板：切回时自动恢复切换前的模型名
+                                // ACC 不需要模板：保留两行占位，让两卡的按钮位置对齐
+                                ui.label(egui::RichText::new(" ").small());
                                 ui.label(
                                     egui::RichText::new("无需模板：自动恢复切换前的模型")
                                         .small()
                                         .weak(),
                                 );
                             }
-                            if !info.warning.is_empty() {
+                            // 警告行也占位，保证左右卡片高度一致
+                            if info.warning.is_empty() {
+                                ui.label(egui::RichText::new(" ").small());
+                            } else {
                                 ui.label(
                                     egui::RichText::new(format!("⚠ {}", info.warning))
                                         .small()
@@ -1978,9 +1982,11 @@ impl LauncherApp {
                     ui.label(egui::RichText::new("（还没有备份）").small().weak());
                 } else {
                     ui.label(
-                        egui::RichText::new("点「还原」会用该备份覆盖当前 config.toml 并重启 ChatGPT。")
-                            .size(12.0)
-                            .weak(),
+                        egui::RichText::new(
+                            "点「还原」会用该备份覆盖当前 config.toml、同步界面模型选择并重启 ChatGPT。",
+                        )
+                        .size(12.0)
+                        .weak(),
                     );
                     egui::ScrollArea::vertical()
                         .id_salt("codex_model_snapshots")
