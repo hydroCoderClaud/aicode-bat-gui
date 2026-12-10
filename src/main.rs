@@ -845,14 +845,8 @@ impl LauncherApp {
     fn ui_codex(&mut self, ctx: &egui::Context) {
         if !self.codex_auto_loaded {
             self.codex_auto_loaded = true;
+            // 读 auth.json，并把「当前 key」对齐到真实值（含上次对调未落盘的修复）
             self.codex_refresh_current();
-            if self.config_mgr.data.global.codex_old_key.trim().is_empty()
-                && !self.codex_current_key.is_empty()
-            {
-                self.config_mgr.data.global.codex_old_key = self.codex_current_key.clone();
-                let _ = self.config_mgr.save();
-            }
-            self.codex_sync_key_slots();
         }
 
         let mut do_read = false;
@@ -880,13 +874,32 @@ impl LauncherApp {
                 );
                 ui.add_space(8.0);
 
-                // ── 当前状态 ──
+                // ── 当前状态：只读，始终来自 auth.json ──
                 ui.horizontal(|ui| {
                     ui.label("auth.json 当前 Key：");
                     if !self.codex_current_key.is_empty() {
+                        let key = self.codex_current_key.clone();
+                        let shown = if self.codex_keys_visible {
+                            key.clone()
+                        } else {
+                            codex::mask_key(&key)
+                        };
+                        ui.label(egui::RichText::new(shown).monospace());
+                        if ui.small_button("📋").on_hover_text("复制当前 key").clicked() {
+                            ui.output_mut(|o| o.copied_text = key);
+                        }
+                        let eye = if self.codex_keys_visible { "🙈" } else { "👁" };
+                        if ui
+                            .small_button(eye)
+                            .on_hover_text("显示/隐藏")
+                            .clicked()
+                        {
+                            self.codex_keys_visible = !self.codex_keys_visible;
+                        }
                         ui.label(
-                            egui::RichText::new(codex::mask_key(&self.codex_current_key))
-                                .monospace(),
+                            egui::RichText::new("（只读，来自 auth.json）")
+                                .small()
+                                .weak(),
                         );
                     } else if !self.codex_current_key_err.is_empty() {
                         ui.label(
@@ -897,24 +910,9 @@ impl LauncherApp {
                     } else {
                         ui.label(egui::RichText::new("（未读取）").weak());
                     }
-                    if !self.codex_current_key.is_empty()
-                        && self.codex_current_key
-                            != self.config_mgr.data.global.codex_old_key.trim()
-                        && self.codex_current_key
-                            != self.config_mgr.data.global.codex_new_key.trim()
-                    {
-                        ui.label(
-                            egui::RichText::new("⚠ 与「当前 key / 替换为」不一致")
-                                .small()
-                                .color(egui::Color32::from_rgb(200, 80, 40)),
-                        )
-                        .on_hover_text(
-                            "auth.json 的当前 Key 既不是「当前 key」也不是「替换为」；执行前建议点「读取」同步",
-                        );
-                    }
                     if ui
                         .button("🔄 读取")
-                        .on_hover_text("从 auth.json 读取当前 key")
+                        .on_hover_text("重新从 auth.json 读取当前 key")
                         .clicked()
                     {
                         do_read = true;
@@ -940,37 +938,6 @@ impl LauncherApp {
                         .spacing([8.0, 6.0])
                         .min_col_width(60.0)
                         .show(ui, |ui| {
-                            ui.label("当前 key:");
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let old = self.config_mgr.data.global.codex_old_key.clone();
-                                    if ui.small_button("📋").on_hover_text("复制当前 key").clicked() {
-                                        ui.output_mut(|o| o.copied_text = old);
-                                    }
-                                    let eye = if self.codex_keys_visible { "🙈" } else { "👁" };
-                                    if ui
-                                        .small_button(eye)
-                                        .on_hover_text("显示/隐藏")
-                                        .clicked()
-                                    {
-                                        self.codex_keys_visible = !self.codex_keys_visible;
-                                    }
-                                    let resp = ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut self.config_mgr.data.global.codex_old_key,
-                                        )
-                                        .password(!self.codex_keys_visible)
-                                        .hint_text("auth.json 里正在使用的 key")
-                                        .desired_width(ui.available_width()),
-                                    );
-                                    if resp.changed() {
-                                        let _ = self.config_mgr.save();
-                                    }
-                                },
-                            );
-                            ui.end_row();
-
                             ui.label("替换为 key:");
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -1396,48 +1363,27 @@ impl LauncherApp {
 
         if do_read {
             self.codex_refresh_current();
-            let reconciled = self.codex_sync_key_slots();
-            let mut filled_old = false;
-            if !reconciled && !self.codex_current_key.is_empty() {
-                let current = self.codex_current_key.clone();
-                if self.config_mgr.data.global.codex_old_key.trim() != current.as_str() {
-                    self.config_mgr.data.global.codex_old_key = current;
-                    filled_old = true;
-                    if let Err(e) = self.config_mgr.save() {
-                        self.status = format!("⚠ 读取后保存失败：{}", e);
-                    }
-                }
-            }
             self.status = if !self.codex_current_key_err.is_empty() {
                 format!("读取失败：{}", self.codex_current_key_err)
-            } else if reconciled {
-                "已读取 auth.json；上次对调状态未保存，已自动校正「当前 key / 替换为」".to_string()
-            } else if filled_old {
-                "已读取 auth.json，并把实际在用的 key 填到「当前 key」".to_string()
             } else {
-                "auth.json 当前 Key 与「当前 key」一致".to_string()
+                "已重新读取 auth.json，「当前 key」已同步到实际值".to_string()
             };
         }
 
         if do_switch {
-            // 执行前先和 auth.json 对一次，避免「当前 key / 替换为」陈旧导致空转
+            // 执行前再读一次，确保「当前 key」就是 auth.json 里的真实值
             self.codex_refresh_current();
-            let corrected = self.codex_sync_key_slots();
             let old_key = self.config_mgr.data.global.codex_old_key.trim().to_string();
             let new_key = self.config_mgr.data.global.codex_new_key.trim().to_string();
             if old_key.is_empty() {
-                self.status = "❌ 请先填写「当前 key」（或点「读取」）".into();
+                self.status = "❌ 未能从 auth.json 读到当前 key，请检查文件后点「读取」".into();
             } else if new_key.is_empty() {
                 self.status = "❌ 请填写「替换为 key」".into();
             } else if old_key == new_key {
-                self.status = "❌ 「当前 key」与「替换为 key」相同".into();
+                self.status = "❌ 「替换为 key」就是当前正在使用的 key，请换成另一个".into();
             } else {
                 self.codex_confirm = Some(CodexConfirm::Switch);
-                self.status = if corrected {
-                    "等待确认：auth.json 已是「替换为」的 key，已自动对调，将换回「当前 key」".into()
-                } else {
-                    "等待确认：请检查 ChatGPT 是否正在思考中".into()
-                };
+                self.status = "等待确认：请检查 ChatGPT 是否正在思考中".into();
             }
         }
 
@@ -1576,6 +1522,11 @@ impl LauncherApp {
         ctx.request_repaint();
     }
 
+    /// 读取 auth.json 的当前 key，并让「当前 key」始终跟随它。
+    ///
+    /// 「当前 key」在新的交互里是只读的，唯一来源就是 auth.json，所以每次刷新都会：
+    /// 1. 修正上次「执行成功但对调没落盘」的情况；
+    /// 2. 把「当前 key」对齐到真实值，避免界面里存着一个过期的 key。
     fn codex_refresh_current(&mut self) {
         match codex::read_current_key(&self.config_mgr.data.global.codex_auth_path) {
             Ok(key) => {
@@ -1585,38 +1536,26 @@ impl LauncherApp {
             Err(e) => {
                 self.codex_current_key.clear();
                 self.codex_current_key_err = e;
+                return;
             }
         }
-    }
 
-    /// 用 auth.json 的当前 Key 校正「当前 key / 替换为」。
-    /// 场景：上一次对调已完成（auth.json 已是「替换为」的 key），但界面状态没来得及保存。
-    fn codex_sync_key_slots(&mut self) -> bool {
-        let current = self.codex_current_key.trim().to_string();
-        if current.is_empty() {
-            return false;
-        }
-        let changed = config::reconcile_codex_key_slots(
+        let current = self.codex_current_key.clone();
+        let changed = config::adopt_codex_current_key(
             &mut self.config_mgr.data.global.codex_old_key,
             &mut self.config_mgr.data.global.codex_new_key,
             &current,
         );
         if changed {
             match self.config_mgr.save() {
-                Ok(()) => {
-                    self.codex_log.push(
-                        "ℹ auth.json 已是「替换为」的 key，已自动对调「当前 key / 替换为」"
-                            .to_string(),
-                    );
-                    self.status = "已按 auth.json 自动校正「当前 key / 替换为」".into();
-                }
-                Err(e) => self.codex_log.push(format!(
-                    "⚠ 校正「当前 key / 替换为」后保存失败：{}",
-                    e
-                )),
+                Ok(()) => self
+                    .codex_log
+                    .push("ℹ 已按 auth.json 同步「当前 key」".to_string()),
+                Err(e) => self
+                    .codex_log
+                    .push(format!("⚠ 同步「当前 key」后保存失败：{}", e)),
             }
         }
-        changed
     }
 
     fn start_codex_switch(&mut self, ctx: &egui::Context) {
@@ -1626,7 +1565,7 @@ impl LauncherApp {
         let old_key = self.config_mgr.data.global.codex_old_key.trim().to_string();
         let new_key = self.config_mgr.data.global.codex_new_key.trim().to_string();
         if old_key.is_empty() {
-            self.status = "❌ 请先填写「当前 key」（或点「读取」）".into();
+            self.status = "❌ 未能从 auth.json 读到当前 key，请检查文件后点「读取」".into();
             return;
         }
         if new_key.is_empty() {
@@ -1634,7 +1573,7 @@ impl LauncherApp {
             return;
         }
         if old_key == new_key {
-            self.status = "❌ 「当前 key」与「替换为 key」相同".into();
+            self.status = "❌ 「替换为 key」就是当前正在使用的 key，请换成另一个".into();
             return;
         }
 

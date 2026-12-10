@@ -118,6 +118,18 @@ pub fn reconcile_codex_key_slots(old_key: &mut String, new_key: &mut String, cur
     }
 }
 
+/// 让「当前 key」始终跟随 auth.json：先修正上次没来得及落盘的对调，
+/// 再把「当前 key」对齐到真实值。返回是否改动了配置。
+pub fn adopt_codex_current_key(old_key: &mut String, new_key: &mut String, current: &str) -> bool {
+    let mut changed = reconcile_codex_key_slots(old_key, new_key, current);
+    let current = current.trim();
+    if !current.is_empty() && old_key.trim() != current {
+        *old_key = current.to_string();
+        changed = true;
+    }
+    changed
+}
+
 /// 后台线程用：把「当前 key / 替换为」直接写成指定值。
 /// 绝对赋值，重复执行结果一致，避免「换了 key 但界面状态没保存」。
 pub fn set_codex_key_slots(config_path: &str, old_key: &str, new_key: &str) -> Result<(), String> {
@@ -350,6 +362,28 @@ mod tests {
         assert!(!reconcile_codex_key_slots(&mut old, &mut new, ""));
         assert_eq!(old, "sk-a");
         assert_eq!(new, "sk-b");
+    }
+
+    #[test]
+    fn adopts_auth_key_when_slots_are_stale() {
+        let mut old = "sk-a".to_string();
+        let mut new = "sk-b".to_string();
+        // auth.json 里是第三个 key：把「当前 key」对齐到真实值，「替换为」保持不变
+        assert!(adopt_codex_current_key(&mut old, &mut new, "sk-c"));
+        assert_eq!(old, "sk-c");
+        assert_eq!(new, "sk-b");
+        // 已经一致时不再改动
+        assert!(!adopt_codex_current_key(&mut old, &mut new, "sk-c"));
+    }
+
+    #[test]
+    fn adopt_prefers_reconcile_before_alignment() {
+        let mut old = "sk-a".to_string();
+        let mut new = "sk-b".to_string();
+        // auth.json 已是「替换为」的 key：先对调（newkey 记成 sk-a），再把当前 key 对齐
+        assert!(adopt_codex_current_key(&mut old, &mut new, "sk-b"));
+        assert_eq!(old, "sk-b");
+        assert_eq!(new, "sk-a");
     }
 
     #[test]
