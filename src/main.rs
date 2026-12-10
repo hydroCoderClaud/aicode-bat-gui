@@ -167,6 +167,8 @@ struct LauncherApp {
     dark_mode:      bool,
     pending_delete: bool,
     config_search:  String,  // 配置列表搜索框
+    /// 首帧是否已按屏幕可用空间调整过窗口大小与位置
+    window_fitted:  bool,
     // 系统托盘
     #[cfg(windows)]
     tray_icon:      Option<tray_icon::TrayIcon>,
@@ -271,6 +273,7 @@ impl LauncherApp {
             dark_mode:      false,
             pending_delete: false,
             config_search:  String::new(),
+            window_fitted:  false,
             #[cfg(windows)]
             tray_icon:      None,
             #[cfg(windows)]
@@ -2265,6 +2268,29 @@ impl LauncherApp {
 
 impl eframe::App for LauncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // ── 首帧：按显示器尺寸收缩窗口并居中 ─────────────────────────────
+        // 固定 1024x768 在高缩放比（如 150%）下会超出屏幕，底部被任务栏挡住。
+        // 这里预留标题栏与任务栏的空间，超出就收缩，并让窗口居中。
+        if !self.window_fitted {
+            self.window_fitted = true;
+            if let Some(mon) = ctx.input(|i| i.viewport().monitor_size) {
+                let max_w = (mon.x - 40.0).max(640.0);
+                let max_h = (mon.y - 100.0).max(420.0);
+                let cur = ctx
+                    .input(|i| i.viewport().inner_rect)
+                    .map(|r| r.size())
+                    .unwrap_or(egui::vec2(1024.0, 768.0));
+                let w = cur.x.min(max_w);
+                let h = cur.y.min(max_h);
+                if (w, h) != (cur.x, cur.y) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+                }
+                let x = ((mon.x - w) * 0.5).max(0.0);
+                let y = ((mon.y - h) * 0.5 - 30.0).max(0.0);
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+            }
+        }
+
         // ── 检查其他实例传来的右键打开目录 ───────────────────────────────
         {
             let path = open_dir_signal_path();
