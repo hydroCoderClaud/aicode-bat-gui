@@ -137,6 +137,7 @@ fn load_cjk_font(ctx: &egui::Context) {
 enum CodexConfirm {
     Switch,
     Restart,
+    Restore,
     Model(codex_model::ModelKind),
 }
 
@@ -853,6 +854,7 @@ impl LauncherApp {
         let mut do_save = false;
         let mut do_restart = false;
         let mut do_switch = false;
+        let mut do_restore = false;
         let mut do_add_history = false;
         let mut fill_new: Option<usize> = None;
         let mut delete_history: Option<usize> = None;
@@ -1161,6 +1163,9 @@ impl LauncherApp {
                 let can_start = !self.codex_running
                     && !self.codex_model_running
                     && self.codex_confirm.is_none();
+                // 读不到当前 key（文件损坏/缺字段/无权限）时不允许执行，避免白关一次 ChatGPT
+                let can_switch =
+                    can_start && self.codex_current_key_err.is_empty() && !self.codex_current_key.is_empty();
                 ui.horizontal(|ui| {
                     if ui
                         .button("💾 保存配置")
@@ -1180,11 +1185,17 @@ impl LauncherApp {
                     let run_btn = egui::Button::new(
                         egui::RichText::new("🚀 关闭 ChatGPT → 替换 auth.json → 重启").strong(),
                     );
-                    if ui
-                        .add_enabled(can_start, run_btn)
-                        .on_hover_text("真正把 ~/.codex/auth.json 里的 OPENAI_API_KEY 改成「替换为」的 key")
-                        .clicked()
-                    {
+                    let run_resp = ui.add_enabled(can_switch, run_btn);
+                    let tip = if !self.codex_current_key_err.is_empty() {
+                        format!(
+                            "auth.json 读取失败，先修复后再换：{}",
+                            self.codex_current_key_err
+                        )
+                    } else {
+                        "真正把 ~/.codex/auth.json 里的 OPENAI_API_KEY 改成「替换为」的 key"
+                            .to_string()
+                    };
+                    if run_resp.on_hover_text(tip).clicked() {
                         do_switch = true;
                     }
                     if self.codex_running {
@@ -1206,6 +1217,34 @@ impl LauncherApp {
                     .size(12.0)
                     .weak(),
                 );
+
+                // 备份恢复：放在主操作区，避免埋进高级设置里找不到
+                ui.add_space(6.0);
+                let backup_dir = self.codex_backup_dir();
+                let backups = codex::list_backups(&backup_dir);
+                ui.horizontal(|ui| {
+                    let restore_btn = egui::Button::new("↩ 恢复最近的备份");
+                    let restore_tip = if backups.is_empty() {
+                        format!("{} 里还没有 auth.json 备份", backup_dir.display())
+                    } else {
+                        format!(
+                            "用最近一次备份覆盖 auth.json：\n{}",
+                            backups.last().unwrap().display()
+                        )
+                    };
+                    if ui
+                        .add_enabled(can_start && !backups.is_empty(), restore_btn)
+                        .on_hover_text(restore_tip)
+                        .clicked()
+                    {
+                        do_restore = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("{} 个备份", backups.len()))
+                            .size(12.0)
+                            .weak(),
+                    );
+                });
 
                 ui.add_space(6.0);
                 ui.separator();
@@ -1391,6 +1430,11 @@ impl LauncherApp {
             self.codex_confirm = Some(CodexConfirm::Restart);
             self.status = "等待确认：请检查 ChatGPT 是否正在思考中".into();
         }
+
+        if do_restore {
+            self.codex_confirm = Some(CodexConfirm::Restore);
+            self.status = "等待确认：恢复最近一次 auth.json 备份".into();
+        }
     }
 
     /// 添加一条 key 记录（去重、最新在前、最多保留 50 条），返回是否新增
@@ -1438,6 +1482,13 @@ impl LauncherApp {
         let mut confirm = false;
         let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
+        let restore_name = codex::latest_backup(&self.codex_backup_dir())
+            .and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+
         egui::Window::new("请确认")
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .collapsible(false)
@@ -1466,6 +1517,14 @@ impl LauncherApp {
                         "确认后将：关闭 ChatGPT → 重新拉起 ChatGPT（不修改 auth.json）。"
                             .to_string()
                     }
+                    CodexConfirm::Restore => format!(
+                        "确认后将：关闭 ChatGPT → 备份当前 auth.json → 用 {} 覆盖 → 重新拉起 ChatGPT。",
+                        if restore_name.is_empty() {
+                            "（没有可用备份）"
+                        } else {
+                            restore_name.as_str()
+                        }
+                    ),
                     CodexConfirm::Model(model) => format!(
                         "确认后将：关闭 ChatGPT（若在运行）→ 备份现有 config.toml → 用 {} 覆盖 ~/.codex/config.toml → 重新拉起 ChatGPT。",
                         model.template_file()
@@ -1488,6 +1547,7 @@ impl LauncherApp {
             match kind {
                 CodexConfirm::Switch => self.start_codex_switch(ctx),
                 CodexConfirm::Restart => self.start_codex_restart(ctx),
+                CodexConfirm::Restore => self.start_codex_restore(ctx),
                 CodexConfirm::Model(model) => self.start_codex_model(model, ctx),
             }
         } else if cancel {
@@ -1558,6 +1618,14 @@ impl LauncherApp {
         }
     }
 
+    /// 备份目录：与 launcher_config.json 同级下的 backup/
+    fn codex_backup_dir(&self) -> std::path::PathBuf {
+        std::path::Path::new(&self.config_mgr.config_path)
+            .parent()
+            .map(|p| p.join("backup"))
+            .unwrap_or_else(|| std::path::PathBuf::from("backup"))
+    }
+
     fn start_codex_switch(&mut self, ctx: &egui::Context) {
         if self.codex_running || self.codex_model_running {
             return;
@@ -1577,10 +1645,7 @@ impl LauncherApp {
             return;
         }
 
-        let backup_dir = std::path::Path::new(&self.config_mgr.config_path)
-            .parent()
-            .map(|p| p.join("backup"))
-            .unwrap_or_else(|| std::path::PathBuf::from("backup"));
+        let backup_dir = self.codex_backup_dir();
 
         let req = codex::Request {
             auth_path: self.config_mgr.data.global.codex_auth_path.clone(),
@@ -1618,6 +1683,42 @@ impl LauncherApp {
         });
 
         self.status = "正在执行：关闭 ChatGPT → 替换 auth.json → 重启…".into();
+        ctx.request_repaint();
+    }
+
+    fn start_codex_restore(&mut self, ctx: &egui::Context) {
+        if self.codex_running || self.codex_model_running {
+            return;
+        }
+        let backup_dir = self.codex_backup_dir();
+        let Some(backup_file) = codex::latest_backup(&backup_dir) else {
+            self.status = "❌ 备份目录里没有可恢复的 auth.json 备份".into();
+            return;
+        };
+
+        let req = codex::RestoreRequest {
+            auth_path: self.config_mgr.data.global.codex_auth_path.clone(),
+            process_name: self.config_mgr.data.global.codex_process_name.clone(),
+            app_id: self.config_mgr.data.global.codex_app_id.clone(),
+            backup_dir,
+            backup_file,
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel::<codex::Event>();
+        self.codex_rx = Some(rx);
+        self.codex_running = true;
+        self.codex_log.clear();
+        self.codex_log.push("开始恢复最近的 auth.json 备份…".to_string());
+
+        std::thread::spawn(move || {
+            let mut send = |msg: String| {
+                let _ = tx.send(codex::Event::Log(msg));
+            };
+            let outcome = codex::run_restore(&req, &mut send);
+            let _ = tx.send(codex::Event::Done(outcome));
+        });
+
+        self.status = "正在执行：关闭 ChatGPT → 恢复备份 → 重启…".into();
         ctx.request_repaint();
     }
 
@@ -1663,8 +1764,17 @@ impl LauncherApp {
                             .push(format!("⚠ 保存「当前 key / 替换为」失败：{}", e));
                     }
                     self.codex_refresh_current();
+                } else if outcome.restored {
+                    // 恢复备份后「当前 key」跟随文件即可，不做对调
+                    self.codex_refresh_current();
                 }
-                self.status = if outcome.key_changed {
+                self.status = if outcome.restored {
+                    if outcome.launch_ok {
+                        "✅ 已恢复备份并重启 ChatGPT".into()
+                    } else {
+                        "⚠ 已恢复备份，但 ChatGPT 启动未确认".into()
+                    }
+                } else if outcome.key_changed {
                     if outcome.launch_ok {
                         "✅ 已换 Key 并重启 ChatGPT".into()
                     } else {
@@ -1675,7 +1785,9 @@ impl LauncherApp {
                 };
             } else {
                 self.codex_refresh_current();
-                self.status = if outcome.key_changed {
+                self.status = if outcome.restored {
+                    "❌ 恢复备份失败，详见执行日志".into()
+                } else if outcome.key_changed {
                     "❌ 换 Key 失败，详见执行日志".into()
                 } else {
                     "❌ 重启失败，详见执行日志".into()

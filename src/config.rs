@@ -130,9 +130,38 @@ pub fn adopt_codex_current_key(old_key: &mut String, new_key: &mut String, curre
     changed
 }
 
+/// 配置文件写入锁：UI 线程与后台线程（换 Key / 换模型）都会写 launcher_config.json，
+/// 必须串行化，避免两份 write 交错写出半截 JSON。
+static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 原子写：先写同目录临时文件，再 rename 覆盖。中途崩溃也不会留下半截 JSON。
+fn write_json_atomic(path: &str, content: &str) -> Result<(), String> {
+    let target = std::path::Path::new(path);
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建目录 {} 失败：{}", parent.display(), e))?;
+        }
+    }
+
+    let tmp = target.with_extension("json.tmp-aicode");
+    std::fs::write(&tmp, content)
+        .map_err(|e| format!("写入 {} 失败：{}", tmp.display(), e))?;
+    match std::fs::rename(&tmp, target) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("写入 {} 失败：{}", path, e))
+        }
+    }
+}
+
 /// 后台线程用：把「当前 key / 替换为」直接写成指定值。
 /// 绝对赋值，重复执行结果一致，避免「换了 key 但界面状态没保存」。
 pub fn set_codex_key_slots(config_path: &str, old_key: &str, new_key: &str) -> Result<(), String> {
+    let _guard = CONFIG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let text = std::fs::read_to_string(config_path)
         .map_err(|e| format!("读取 {} 失败：{}", config_path, e))?;
     let mut data: LauncherConfigData = serde_json::from_str(&text)
@@ -141,8 +170,7 @@ pub fn set_codex_key_slots(config_path: &str, old_key: &str, new_key: &str) -> R
     data.global.codex_new_key = new_key.to_string();
     let content =
         serde_json::to_string_pretty(&data).map_err(|e| format!("序列化失败：{}", e))?;
-    std::fs::write(config_path, content)
-        .map_err(|e| format!("写入 {} 失败：{}", config_path, e))
+    write_json_atomic(config_path, &content)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,9 +228,10 @@ impl ConfigManager {
     pub fn save(&self) -> Result<(), String> {
         let content = serde_json::to_string_pretty(&self.data)
             .map_err(|e| format!("序列化失败：{}", e))?;
-        std::fs::write(&self.config_path, content)
-            .map_err(|e| format!("写入失败：{}", e))?;
-        Ok(())
+        let _guard = CONFIG_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        write_json_atomic(&self.config_path, &content)
     }
 
     // --- configs 操作 ---

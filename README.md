@@ -11,7 +11,7 @@ Windows 桌面 GUI 应用，用于管理和启动 Claude Code，并保存常用�
 - **右键菜单**：在 Windows 文件浏览器中右键快速启动
 - **数据备份**：一键备份配置和密码数据，支持打开备份目录
 - **密码管理**：安全存储 API 密钥和认证令牌
-- **Codex 换 Key**：一键关闭 ChatGPT 桌面版、把 `~/.codex/auth.json` 的 `OPENAI_API_KEY` 换成「替换为」的 key 并重启 ChatGPT；成功后「当前 key / 替换为」自动对调，再点一次即可换回；也可只重启不换 Key（仅 Windows）
+- **Codex 换 Key**：一键关闭 ChatGPT 桌面版、把 `~/.codex/auth.json` 的 `OPENAI_API_KEY` 换成「替换为」的 key 并重启 ChatGPT；成功后「当前 key / 替换为」自动对调，再点一次即可换回；执行前会预检文件与备份目录，写入失败自动回滚，也可一键恢复最近的备份；也支持只重启不换 Key（仅 Windows）
 - **Key 记录列表**：保存多个 key，可增删、编辑来源/备注、一键填入「替换为 key」；记录只存在本机配置里，不会写入 `auth.json`
 
 ## 技术栈
