@@ -498,61 +498,105 @@ impl LauncherApp {
         let mut do_move_field_down: Option<usize> = None;
 
         // ── 左侧搜索 + 列表 ─────────────────────────────────────────────
-        egui::SidePanel::left("kc_sidebar").width_range(160.0..=280.0).show(ctx, |ui| {
-            ui.add_space(4.0);
+        // 先算好过滤结果：列表、计数和回车选中都在同一帧内使用
+        let filtered: Vec<(String, String, Vec<String>)> = self
+            .keychain_mgr
+            .search(&self.kc_search, &self.kc_filter_tag)
+            .into_iter()
+            .map(|e| (e.id.clone(), e.name.clone(), e.tags.clone()))
+            .collect();
+        let all_tags = self.keychain_mgr.all_tags();
+        let total_count = self.keychain_mgr.data.entries.len();
 
-            // 新增按钮置顶
-            if ui.button("➕ 新增记录").clicked() {
-                do_new = true;
-            }
+        egui::SidePanel::left("kc_sidebar")
+            .width_range(170.0..=320.0)
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
 
-            ui.add_space(4.0);
-
-            // 搜索框
-            ui.horizontal(|ui| {
-                ui.label("🔍");
-                ui.add(egui::TextEdit::singleline(&mut self.kc_search)
-                    .hint_text("搜索...")
-                    .desired_width(ui.available_width()));
-            });
-
-            ui.add_space(4.0);
-
-            // 标签筛选按钮
-            let all_tags = self.keychain_mgr.all_tags();
-            if !all_tags.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.selectable_label(self.kc_filter_tag.is_empty(), "全部").clicked() {
-                        self.kc_filter_tag.clear();
-                    }
-                    for tag in &all_tags {
-                        if ui.selectable_label(self.kc_filter_tag == *tag, tag).clicked() {
-                            if self.kc_filter_tag == *tag {
-                                self.kc_filter_tag.clear();
-                            } else {
-                                self.kc_filter_tag = tag.clone();
-                            }
-                        }
-                    }
-                });
-                ui.add_space(2.0);
-            }
-
-            ui.separator();
-
-            // 过滤后的列表（可滚动）
-            let filtered: Vec<_> = self.keychain_mgr.search(&self.kc_search, &self.kc_filter_tag)
-                .into_iter().map(|e| (e.id.clone(), e.name.clone())).collect();
-
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for (id, name) in &filtered {
-                    let selected = self.kc_selected_id == *id;
-                    if ui.selectable_label(selected, name).clicked() {
-                        select_id = Some(id.clone());
-                    }
+                if ui
+                    .add_sized([ui.available_width(), 26.0], egui::Button::new("➕ 新增记录"))
+                    .clicked()
+                {
+                    do_new = true;
                 }
+
+                ui.add_space(4.0);
+
+                // 搜索框
+                let search = ui.add(
+                    egui::TextEdit::singleline(&mut self.kc_search)
+                        .hint_text("🔍 搜索名称 / 标签 / 字段")
+                        .desired_width(f32::INFINITY),
+                );
+                // 回车直接选中第一条匹配结果，省去再点一次
+                if search.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && !filtered.is_empty()
+                {
+                    select_id = Some(filtered[0].0.clone());
+                }
+
+                // 标签筛选默认收起：平时只占一行，标签再多也不会把列表挤下去
+                if !all_tags.is_empty() {
+                    let header = if self.kc_filter_tag.is_empty() {
+                        format!("🏷 标签筛选（{}）", all_tags.len())
+                    } else {
+                        format!("🏷 标签筛选 · 当前：{}", self.kc_filter_tag)
+                    };
+                    egui::CollapsingHeader::new(egui::RichText::new(header).small())
+                        // 固定 id：标题文字会随筛选变化，不加 id_salt 会因 id 改变而自动收起
+                        .id_salt("kc_tag_filter")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .selectable_label(self.kc_filter_tag.is_empty(), "全部")
+                                    .clicked()
+                                {
+                                    self.kc_filter_tag.clear();
+                                }
+                                for tag in &all_tags {
+                                    let selected = self.kc_filter_tag == *tag;
+                                    if ui.selectable_label(selected, tag).clicked() {
+                                        if selected {
+                                            self.kc_filter_tag.clear();
+                                        } else {
+                                            self.kc_filter_tag = tag.clone();
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                }
+
+                ui.add_space(2.0);
+                let count_text = if filtered.len() == total_count {
+                    format!("{} 条记录", total_count)
+                } else {
+                    format!("{} / {} 条", filtered.len(), total_count)
+                };
+                ui.label(egui::RichText::new(count_text).small().weak());
+                ui.separator();
+
+                // 过滤后的列表（整行可点，选中高亮）
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if filtered.is_empty() {
+                            ui.add_space(8.0);
+                            ui.label(egui::RichText::new("没有匹配的记录").small().weak());
+                            return;
+                        }
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for (id, name, tags) in &filtered {
+                                if kc_list_row(ui, self.kc_selected_id == *id, name, tags).clicked() {
+                                    select_id = Some(id.clone());
+                                }
+                            }
+                        });
+                    });
             });
-        });
 
         // ── 右侧详情（始终可编辑）──────────────────────────────────────
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -2863,6 +2907,49 @@ fn is_secret_field(key: &str) -> bool {
     let k = key.to_lowercase();
     k.contains("密码") || k.contains("password") || k.contains("secret")
         || k.contains("token") || k.contains("key")
+}
+
+/// 密码助手左侧列表的一行：整行可点、选中整行高亮、标签作为悬停提示。
+///
+/// 不用 `selectable_label` 是因为它只按文字宽度绘制背景，点击区域和
+/// 选中高亮都会缩成一小块；这里统一按行高绘制，观感更整齐。
+fn kc_list_row(ui: &mut egui::Ui, selected: bool, name: &str, tags: &[String]) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.visuals();
+        let fill = if selected {
+            Some(visuals.selection.bg_fill)
+        } else if response.hovered() {
+            Some(visuals.widgets.hovered.weak_bg_fill)
+        } else {
+            None
+        };
+        if let Some(fill) = fill {
+            ui.painter().rect_filled(rect, 4.0, fill);
+        }
+
+        let color = if selected {
+            visuals.selection.stroke.color
+        } else {
+            visuals.text_color()
+        };
+        ui.painter().with_clip_rect(rect).text(
+            rect.left_center() + egui::vec2(8.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            name,
+            egui::FontId::proportional(13.5),
+            color,
+        );
+    }
+
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if tags.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tags.join(" · "))
+    }
 }
 
 // ── 右键菜单注册 ──────────────────────────────────────────────────────────────
