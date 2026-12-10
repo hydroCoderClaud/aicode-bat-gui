@@ -1,5 +1,5 @@
 // 配置文件结构定义
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, BTreeMap};
 
 /// AICLI 只服务 Claude Code，启动命令与环境变量名固定
@@ -42,6 +42,54 @@ pub struct Global {
     pub default_config: String,
     #[serde(default)]
     pub backup_directory: String,  // 额外的备份目录，为空则只备份到程序目录下的 backup/
+    // ── Codex 换 Key（第三个 tab）────────────────────────────────────────
+    #[serde(default)]
+    pub codex_old_key: String,      // 当前 auth.json 中的 key，执行后与 newkey 互换
+    #[serde(default)]
+    pub codex_new_key: String,      // 待写入 auth.json 的 key
+    #[serde(default)]
+    pub codex_auth_path: String,    // 为空 = %USERPROFILE%\.codex\auth.json
+    #[serde(default)]
+    pub codex_process_name: String, // 为空 = ChatGPT.exe
+    #[serde(default)]
+    pub codex_app_id: String,       // 为空 = OpenAI.Codex_2p2nqsd0c76g0!App
+    #[serde(default)]
+    pub codex_config_path: String,  // 为空 = %USERPROFILE%\.codex\config.toml
+    #[serde(default, deserialize_with = "deserialize_key_history")]
+    pub codex_key_history: Vec<CodexKeyEntry>, // 历史 key（最新在前），仅保存在本机配置里
+}
+
+/// 历史 Key 条目：key + 来源/备注
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CodexKeyEntry {
+    pub key: String,
+    #[serde(default)]
+    pub source: String,
+}
+
+/// 兼容旧配置：历史 key 曾经是纯字符串数组
+fn deserialize_key_history<'de, D>(deserializer: D) -> Result<Vec<CodexKeyEntry>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawEntry {
+        Legacy(String),
+        Entry(CodexKeyEntry),
+    }
+
+    let raw = Vec::<RawEntry>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|item| match item {
+            RawEntry::Legacy(key) => CodexKeyEntry {
+                key,
+                source: String::new(),
+            },
+            RawEntry::Entry(entry) => entry,
+        })
+        .collect())
 }
 
 fn default_env_hints() -> String {
@@ -51,6 +99,38 @@ fn default_env_hints() -> String {
      ANTHROPIC_DEFAULT_HAIKU_MODEL=Claude - 映射 Haiku 到指定模型\n\
      CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=Claude - 上下文压缩触发百分比（0-100）"
         .to_string()
+}
+
+/// auth.json 已经变成 newkey，说明上一次互换的界面状态没来得及落盘：
+/// 把 oldkey/newkey 互换回来，返回是否发生了调整。
+pub fn reconcile_codex_key_slots(old_key: &mut String, new_key: &mut String, current: &str) -> bool {
+    let current = current.trim();
+    if current.is_empty() {
+        return false;
+    }
+    if new_key.trim() == current && old_key.trim() != current {
+        let previous_old = std::mem::take(old_key);
+        *old_key = current.to_string();
+        *new_key = previous_old;
+        true
+    } else {
+        false
+    }
+}
+
+/// 后台线程用：把 oldkey/newkey 直接写成指定值。
+/// 绝对赋值，重复执行结果一致，避免「换了 key 但界面状态没保存」。
+pub fn set_codex_key_slots(config_path: &str, old_key: &str, new_key: &str) -> Result<(), String> {
+    let text = std::fs::read_to_string(config_path)
+        .map_err(|e| format!("读取 {} 失败：{}", config_path, e))?;
+    let mut data: LauncherConfigData = serde_json::from_str(&text)
+        .map_err(|e| format!("解析 {} 失败：{}", config_path, e))?;
+    data.global.codex_old_key = old_key.to_string();
+    data.global.codex_new_key = new_key.to_string();
+    let content =
+        serde_json::to_string_pretty(&data).map_err(|e| format!("序列化失败：{}", e))?;
+    std::fs::write(config_path, content)
+        .map_err(|e| format!("写入 {} 失败：{}", config_path, e))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +156,13 @@ impl ConfigManager {
                     last_directory: String::new(),
                     default_config: String::new(),
                     backup_directory: String::new(),
+                    codex_old_key: String::new(),
+                    codex_new_key: String::new(),
+                    codex_auth_path: String::new(),
+                    codex_process_name: String::new(),
+                    codex_app_id: String::new(),
+                    codex_config_path: String::new(),
+                    codex_key_history: Vec::new(),
                 },
                 tools: vec![],
                 configs: vec![],
@@ -208,5 +295,83 @@ impl ConfigManager {
         } else {
             format!("{} {}", CLAUDE_COMMAND, config.command_args)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(json: &str) -> LauncherConfigData {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn migrates_legacy_string_key_history() {
+        let data = parse(
+            r#"{"global":{"last_directory":"","default_config":"","backup_directory":"",
+                "codex_key_history":["sk-a","sk-b"]},"tools":[],"configs":[]}"#,
+        );
+        assert_eq!(data.global.codex_key_history.len(), 2);
+        assert_eq!(data.global.codex_key_history[0].key, "sk-a");
+        assert_eq!(data.global.codex_key_history[0].source, "");
+        assert_eq!(data.global.codex_key_history[1].key, "sk-b");
+    }
+
+    #[test]
+    fn reads_key_history_entries_with_source() {
+        let data = parse(
+            r#"{"global":{"last_directory":"","default_config":"","backup_directory":"",
+                "codex_key_history":[{"key":"sk-a","source":"账号A"}]},"tools":[],"configs":[]}"#,
+        );
+        assert_eq!(data.global.codex_key_history[0].key, "sk-a");
+        assert_eq!(data.global.codex_key_history[0].source, "账号A");
+    }
+
+    #[test]
+    fn reconciles_interrupted_key_swap() {
+        let mut old = "sk-a".to_string();
+        let mut new = "sk-b".to_string();
+        // auth.json 已经切到 newkey，说明上次互换的界面状态丢了
+        assert!(reconcile_codex_key_slots(&mut old, &mut new, "sk-b"));
+        assert_eq!(old, "sk-b");
+        assert_eq!(new, "sk-a");
+        // 已经校正后不应再次互换
+        assert!(!reconcile_codex_key_slots(&mut old, &mut new, "sk-b"));
+        assert_eq!(old, "sk-b");
+        assert_eq!(new, "sk-a");
+    }
+
+    #[test]
+    fn does_not_reconcile_unknown_key() {
+        let mut old = "sk-a".to_string();
+        let mut new = "sk-b".to_string();
+        assert!(!reconcile_codex_key_slots(&mut old, &mut new, "sk-c"));
+        assert!(!reconcile_codex_key_slots(&mut old, &mut new, ""));
+        assert_eq!(old, "sk-a");
+        assert_eq!(new, "sk-b");
+    }
+
+    #[test]
+    fn set_codex_key_slots_is_idempotent() {
+        let dir =
+            std::env::temp_dir().join(format!("config-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher_config.json");
+        std::fs::write(
+            &path,
+            r#"{"global":{"last_directory":"","default_config":""},"tools":[],"configs":[]}"#,
+        )
+        .unwrap();
+
+        let path_str = path.to_string_lossy().to_string();
+        set_codex_key_slots(&path_str, "sk-new", "sk-old").unwrap();
+        set_codex_key_slots(&path_str, "sk-new", "sk-old").unwrap();
+
+        let data: LauncherConfigData =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(data.global.codex_old_key, "sk-new");
+        assert_eq!(data.global.codex_new_key, "sk-old");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

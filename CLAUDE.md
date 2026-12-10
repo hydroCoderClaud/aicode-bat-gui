@@ -41,6 +41,8 @@ cp target/release/aicode-bat-gui.exe exe/aicode-bat-gui.exe
 | `config.rs` | 数据结构 (`Tool`, `Config`, `Global`, `LauncherConfigData`) + `ConfigManager` CRUD |
 | `launcher.rs` | Windows 启动机制：写 `.bat` 到 `%TEMP%`，通过 `cmd /c` + `CREATE_NEW_CONSOLE` 启动 |
 | `api_test.rs` | 异步 HTTP 连接测试：Anthropic、OpenAI 兼容、Gemini、通用 API |
+| `codex.rs` | Codex 换 Key：关闭/拉起 ChatGPT 桌面版、读写 `~/.codex/auth.json` |
+| `codex_model.rs` | Codex 换模型：校验模板、备份、按模板覆盖 `~/.codex/config.toml` 并回读校验 |
 
 ### Config File (`launcher_config.json`)
 
@@ -65,3 +67,4 @@ Structure:
 - **Tool definitions are data-driven**: `tools` 与 `configs[].tool` 仅作历史数据保留，启动逻辑不再读取。
 - **Window icon**: 窗口标题栏、任务栏、托盘图标统一使用 `assets/app.ico`。
 - **Right-click menu**: 使用 Windows 注册表的经典 shell verb 方式实现，无需 COM DLL。
+- **Codex 换模型**: 模板 `config.gpt.toml` / `config.deepseek.toml` 随程序放在 exe 同级目录，运行时优先读 exe 目录、回退 `~/.codex/`；流程为「关闭 ChatGPT → 备份旧 config.toml 到 backup/ → 临时文件 + rename 覆盖 → 回读校验 → 重新拉起」。DeepSeek 模板的 key 为空或仍为占位符时拒绝执行。

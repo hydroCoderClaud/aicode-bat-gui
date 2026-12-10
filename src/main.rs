@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod codex;
+mod codex_model;
 mod config;
 mod keychain;
 mod launcher;
@@ -132,9 +134,18 @@ fn load_cjk_font(ctx: &egui::Context) {
 // ── 应用状态 ──────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, PartialEq)]
+enum CodexConfirm {
+    Switch,
+    Restart,
+    Model(codex_model::ModelKind),
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum AppTab {
     ConfigManager,
     Keychain,
+    Codex,
+    CodexModel,
 }
 
 struct LauncherApp {
@@ -163,6 +174,27 @@ struct LauncherApp {
     kc_filter_tag:      String,
     kc_visible_fields:  HashSet<usize>,
     kc_pending_delete:  bool,
+    // Codex 换 Key
+    codex_running:          bool,
+    codex_rx:               Option<std::sync::mpsc::Receiver<codex::Event>>,
+    codex_log:              Vec<String>,
+    codex_keys_visible:     bool,
+    codex_auto_loaded:      bool,
+    codex_current_key:      String,
+    codex_current_key_err:  String,
+    codex_confirm:          Option<CodexConfirm>,
+    codex_history_input:    String,
+    codex_history_source_input: String,
+    codex_history_revealed: HashSet<String>,
+    codex_history_edit:     Option<CodexHistoryEdit>,
+    // Codex 换模型
+    codex_model_running:     bool,
+    codex_model_rx:          Option<std::sync::mpsc::Receiver<codex_model::Event>>,
+    codex_model_log:         Vec<String>,
+    codex_model_auto_loaded: bool,
+    codex_model_current:     String,
+    codex_model_current_err: String,
+    codex_model_templates:   Vec<codex_model::TemplateInfo>,
 }
 
 #[derive(Clone, Default)]
@@ -187,6 +219,13 @@ struct KcEditForm {
     name:      String,
     tags_text: String,                  // 逗号分隔的标签文本
     fields:    Vec<(String, String)>,   // 有序键值对
+}
+
+/// 历史 Key 的「来源/备注」行内编辑状态
+#[derive(Clone, Default)]
+struct CodexHistoryEdit {
+    key:    String,
+    source: String,
 }
 
 // ── 初始化 ────────────────────────────────────────────────────────────────────
@@ -237,6 +276,25 @@ impl LauncherApp {
             kc_filter_tag:      String::new(),
             kc_visible_fields:  HashSet::new(),
             kc_pending_delete:  false,
+            codex_running:         false,
+            codex_rx:              None,
+            codex_log:             Vec::new(),
+            codex_keys_visible:    false,
+            codex_auto_loaded:     false,
+            codex_current_key:     String::new(),
+            codex_current_key_err: String::new(),
+            codex_confirm:         None,
+            codex_history_input:   String::new(),
+            codex_history_source_input: String::new(),
+            codex_history_revealed: HashSet::new(),
+            codex_history_edit:    None,
+            codex_model_running:     false,
+            codex_model_rx:          None,
+            codex_model_log:         Vec::new(),
+            codex_model_auto_loaded: false,
+            codex_model_current:     String::new(),
+            codex_model_current_err: String::new(),
+            codex_model_templates:   Vec::new(),
         }
     }
 }
@@ -729,6 +787,1331 @@ impl LauncherApp {
             self.status = format!("已删除：{}", name);
         }
     }
+
+    // ── Codex 换 Key UI ──────────────────────────────────────────────────────
+
+    fn ui_codex(&mut self, ctx: &egui::Context) {
+        if !self.codex_auto_loaded {
+            self.codex_auto_loaded = true;
+            self.codex_refresh_current();
+            if self.config_mgr.data.global.codex_old_key.trim().is_empty()
+                && !self.codex_current_key.is_empty()
+            {
+                self.config_mgr.data.global.codex_old_key = self.codex_current_key.clone();
+                let _ = self.config_mgr.save();
+            }
+            self.codex_sync_key_slots();
+        }
+
+        let mut do_read = false;
+        let mut do_save = false;
+        let mut do_swap = false;
+        let mut do_restart = false;
+        let mut do_switch = false;
+        let mut do_add_history = false;
+        let mut do_save_old_history = false;
+        let mut do_save_new_history = false;
+        let mut fill_old: Option<usize> = None;
+        let mut fill_new: Option<usize> = None;
+        let mut delete_history: Option<usize> = None;
+        let mut start_source_edit: Option<usize> = None;
+        let mut save_source: Option<usize> = None;
+        let mut cancel_source_edit = false;
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading("Codex 换 Key");
+                ui.label(
+                    egui::RichText::new(
+                        "关闭 ChatGPT 桌面版 → 用 newkey 替换 ~/.codex/auth.json 中的 OPENAI_API_KEY \
+                         → 重新拉起 ChatGPT。成功后 oldkey / newkey 自动互换，再点一次即可切回。",
+                    )
+                    .size(13.0)
+                    .weak(),
+                );
+                ui.add_space(8.0);
+
+                // ── 当前状态 ──
+                ui.horizontal(|ui| {
+                    ui.label("auth.json 当前 Key：");
+                    if !self.codex_current_key.is_empty() {
+                        ui.label(
+                            egui::RichText::new(codex::mask_key(&self.codex_current_key))
+                                .monospace(),
+                        );
+                    } else if !self.codex_current_key_err.is_empty() {
+                        ui.label(
+                            egui::RichText::new(self.codex_current_key_err.as_str())
+                                .small()
+                                .weak(),
+                        );
+                    } else {
+                        ui.label(egui::RichText::new("（未读取）").weak());
+                    }
+                    if !self.codex_current_key.is_empty()
+                        && self.codex_current_key
+                            != self.config_mgr.data.global.codex_old_key.trim()
+                        && self.codex_current_key
+                            != self.config_mgr.data.global.codex_new_key.trim()
+                    {
+                        ui.label(
+                            egui::RichText::new("⚠ 与 oldkey/newkey 不一致")
+                                .small()
+                                .color(egui::Color32::from_rgb(200, 80, 40)),
+                        )
+                        .on_hover_text(
+                            "auth.json 的当前 Key 既不是 oldkey 也不是 newkey；执行前建议点「读取」同步",
+                        );
+                    }
+                    if ui
+                        .button("🔄 读取")
+                        .on_hover_text("从 auth.json 读取当前 key")
+                        .clicked()
+                    {
+                        do_read = true;
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(format!(
+                        "文件：{}",
+                        codex::resolve_auth_path(&self.config_mgr.data.global.codex_auth_path)
+                            .display()
+                    ))
+                    .small()
+                    .weak(),
+                );
+
+                ui.add_space(6.0);
+                ui.separator();
+
+                // ── key 配置 ──
+                ui.add_enabled_ui(!self.codex_running, |ui| {
+                    egui::Grid::new("codex_keys")
+                        .num_columns(2)
+                        .spacing([8.0, 6.0])
+                        .min_col_width(60.0)
+                        .show(ui, |ui| {
+                            ui.label("oldkey:");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let old = self.config_mgr.data.global.codex_old_key.clone();
+                                    if ui.small_button("📋").on_hover_text("复制 oldkey").clicked() {
+                                        ui.output_mut(|o| o.copied_text = old);
+                                    }
+                                    let eye = if self.codex_keys_visible { "🙈" } else { "👁" };
+                                    if ui
+                                        .small_button(eye)
+                                        .on_hover_text("显示/隐藏")
+                                        .clicked()
+                                    {
+                                        self.codex_keys_visible = !self.codex_keys_visible;
+                                    }
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.config_mgr.data.global.codex_old_key,
+                                        )
+                                        .password(!self.codex_keys_visible)
+                                        .hint_text("当前正在使用的 key")
+                                        .desired_width(ui.available_width()),
+                                    );
+                                    if resp.changed() {
+                                        let _ = self.config_mgr.save();
+                                    }
+                                },
+                            );
+                            ui.end_row();
+
+                            ui.label("newkey:");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let new = self.config_mgr.data.global.codex_new_key.clone();
+                                    if ui.small_button("📋").on_hover_text("复制 newkey").clicked() {
+                                        ui.output_mut(|o| o.copied_text = new);
+                                    }
+                                    let eye = if self.codex_keys_visible { "🙈" } else { "👁" };
+                                    if ui
+                                        .small_button(eye)
+                                        .on_hover_text("显示/隐藏")
+                                        .clicked()
+                                    {
+                                        self.codex_keys_visible = !self.codex_keys_visible;
+                                    }
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.config_mgr.data.global.codex_new_key,
+                                        )
+                                        .password(!self.codex_keys_visible)
+                                        .hint_text("要切换到的 key")
+                                        .desired_width(ui.available_width()),
+                                    );
+                                    if resp.changed() {
+                                        let _ = self.config_mgr.save();
+                                    }
+                                },
+                            );
+                            ui.end_row();
+                        });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("🔁 仅互换输入框")
+                            .on_hover_text("只互换 oldkey/newkey 两个输入框，不修改 auth.json")
+                            .clicked()
+                        {
+                            do_swap = true;
+                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "不碰 auth.json；真正替换 key 请点下方「🚀 换 Key」",
+                            )
+                            .size(12.0)
+                            .weak(),
+                        );
+                    });
+
+                    ui.add_space(6.0);
+                    egui::CollapsingHeader::new("🗂 历史 Key（避免遗忘）")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.codex_history_input)
+                                        .hint_text("粘贴要保存的 key")
+                                        .desired_width(220.0),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.codex_history_source_input,
+                                    )
+                                    .hint_text("来源/备注（可选）")
+                                    .desired_width(140.0),
+                                );
+                                if ui.button("➕ 添加").clicked() {
+                                    do_add_history = true;
+                                }
+                                if ui
+                                    .button("存入 oldkey")
+                                    .on_hover_text(
+                                        "把当前 oldkey 存入历史（来源默认填 oldkey，可先用左边的来源框自定义）",
+                                    )
+                                    .clicked()
+                                {
+                                    do_save_old_history = true;
+                                }
+                                if ui
+                                    .button("存入 newkey")
+                                    .on_hover_text(
+                                        "把当前 newkey 存入历史（来源默认填 newkey，可先用左边的来源框自定义）",
+                                    )
+                                    .clicked()
+                                {
+                                    do_save_new_history = true;
+                                }
+                            });
+
+                            ui.add_space(4.0);
+                            let history =
+                                self.config_mgr.data.global.codex_key_history.clone();
+                            if history.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "（暂无历史 Key，可粘贴 key 后点「➕ 添加」）",
+                                    )
+                                    .size(12.0)
+                                    .weak(),
+                                );
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .max_height(150.0)
+                                    .show(ui, |ui| {
+                                        for (i, entry) in history.iter().enumerate() {
+                                            let revealed = self
+                                                .codex_history_revealed
+                                                .contains(&entry.key);
+                                            let editing = self
+                                                .codex_history_edit
+                                                .as_ref()
+                                                .map_or(false, |e| e.key == entry.key);
+                                            ui.horizontal(|ui| {
+                                                let shown = if revealed {
+                                                    entry.key.clone()
+                                                } else {
+                                                    codex::mask_key(&entry.key)
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(shown).monospace(),
+                                                );
+
+                                                if editing {
+                                                    if let Some(edit) =
+                                                        self.codex_history_edit.as_mut()
+                                                    {
+                                                        let resp = ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut edit.source,
+                                                            )
+                                                            .hint_text("来源/备注")
+                                                            .desired_width(150.0),
+                                                        );
+                                                        if ui.small_button("保存").clicked()
+                                                            || (resp.lost_focus()
+                                                                && ui.input(|i| {
+                                                                    i.key_pressed(
+                                                                        egui::Key::Enter,
+                                                                    )
+                                                                }))
+                                                        {
+                                                            save_source = Some(i);
+                                                        }
+                                                        if ui.small_button("取消").clicked() {
+                                                            cancel_source_edit = true;
+                                                        }
+                                                    }
+                                                } else {
+                                                    let source_text = if entry.source.is_empty()
+                                                    {
+                                                        "来源：未填写".to_string()
+                                                    } else {
+                                                        format!("来源：{}", entry.source)
+                                                    };
+                                                    ui.label(
+                                                        egui::RichText::new(source_text)
+                                                            .size(12.0)
+                                                            .weak(),
+                                                    );
+                                                    if ui
+                                                        .small_button("✎")
+                                                        .on_hover_text("编辑来源/备注")
+                                                        .clicked()
+                                                    {
+                                                        start_source_edit = Some(i);
+                                                    }
+                                                }
+
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if ui
+                                                            .small_button("🗑")
+                                                            .on_hover_text("从历史中删除")
+                                                            .clicked()
+                                                        {
+                                                            delete_history = Some(i);
+                                                        }
+                                                        if ui
+                                                            .small_button("📋")
+                                                            .on_hover_text("复制完整 key")
+                                                            .clicked()
+                                                        {
+                                                            ui.output_mut(|o| {
+                                                                o.copied_text = entry.key.clone()
+                                                            });
+                                                        }
+                                                        let eye =
+                                                            if revealed { "🙈" } else { "👁" };
+                                                        if ui
+                                                            .small_button(eye)
+                                                            .on_hover_text("显示/隐藏")
+                                                            .clicked()
+                                                        {
+                                                            if revealed {
+                                                                self.codex_history_revealed
+                                                                    .remove(&entry.key);
+                                                            } else {
+                                                                self.codex_history_revealed
+                                                                    .insert(entry.key.clone());
+                                                            }
+                                                        }
+                                                        if ui
+                                                            .small_button("→new")
+                                                            .on_hover_text("填入 newkey")
+                                                            .clicked()
+                                                        {
+                                                            fill_new = Some(i);
+                                                        }
+                                                        if ui
+                                                            .small_button("→old")
+                                                            .on_hover_text("填入 oldkey")
+                                                            .clicked()
+                                                        {
+                                                            fill_old = Some(i);
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        }
+                                    });
+                            }
+                            ui.label(
+                                egui::RichText::new(
+                                    "历史 Key 只保存在本机的 launcher_config.json 中",
+                                )
+                                .size(12.0)
+                                .weak(),
+                            );
+                        });
+                });
+
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("key 修改后会自动保存，也可以点下方「💾 保存配置」立即保存。")
+                        .size(12.0)
+                        .weak(),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "执行顺序：关闭进程 → 备份并替换 auth.json → 互换 oldkey/newkey → 拉起 ChatGPT",
+                    )
+                    .size(12.0)
+                    .weak(),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "ChatGPT 完全退出后才会写入 auth.json，点完立刻看文件可能还没变。",
+                    )
+                    .size(12.0)
+                    .weak(),
+                );
+
+                ui.add_space(6.0);
+                let can_start = !self.codex_running
+                    && !self.codex_model_running
+                    && self.codex_confirm.is_none();
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("💾 保存配置")
+                        .on_hover_text("立即写入 launcher_config.json（修改时已自动保存）")
+                        .clicked()
+                    {
+                        do_save = true;
+                    }
+                    let restart_btn = egui::Button::new("🔄 仅重启 ChatGPT");
+                    if ui
+                        .add_enabled(can_start, restart_btn)
+                        .on_hover_text("只关闭并重新拉起 ChatGPT，不修改 auth.json、不换 key")
+                        .clicked()
+                    {
+                        do_restart = true;
+                    }
+                    let run_btn = egui::Button::new(
+                        egui::RichText::new("🚀 关闭 ChatGPT → 替换 auth.json → 重启").strong(),
+                    );
+                    if ui
+                        .add_enabled(can_start, run_btn)
+                        .on_hover_text("真正把 ~/.codex/auth.json 里的 OPENAI_API_KEY 改成 newkey")
+                        .clicked()
+                    {
+                        do_switch = true;
+                    }
+                    if self.codex_running {
+                        ui.add(egui::Spinner::new());
+                        ui.label("执行中…");
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "「仅重启」只关闭并重新拉起 ChatGPT，不读取、不修改 auth.json，也不互换 key。",
+                    )
+                    .size(12.0)
+                    .weak(),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "「替换 auth.json」会先备份原文件，再写入 newkey 并回读校验；只有这一步会真正改 key。",
+                    )
+                    .size(12.0)
+                    .weak(),
+                );
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(egui::RichText::new("执行日志").strong());
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if self.codex_log.is_empty() {
+                            ui.label(egui::RichText::new("（尚未执行）").weak());
+                        }
+                        for line in &self.codex_log {
+                            ui.label(egui::RichText::new(line).monospace().small());
+                        }
+                    });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.collapsing("⚙ 高级设置", |ui| {
+                    egui::Grid::new("codex_advanced")
+                        .num_columns(2)
+                        .spacing([8.0, 6.0])
+                        .min_col_width(60.0)
+                        .show(ui, |ui| {
+                            ui.label("auth.json:");
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.config_mgr.data.global.codex_auth_path,
+                                )
+                                .hint_text("留空 = 用户目录\\.codex\\auth.json")
+                                .desired_width(f32::INFINITY),
+                            );
+                            if resp.changed() {
+                                let _ = self.config_mgr.save();
+                            }
+                            ui.end_row();
+
+                            ui.label("进程名:");
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.config_mgr.data.global.codex_process_name,
+                                )
+                                .hint_text("留空 = ChatGPT.exe")
+                                .desired_width(f32::INFINITY),
+                            );
+                            if resp.changed() {
+                                let _ = self.config_mgr.save();
+                            }
+                            ui.end_row();
+
+                            ui.label("启动入口:");
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.config_mgr.data.global.codex_app_id,
+                                )
+                                .hint_text("留空 = OpenAI.Codex_2p2nqsd0c76g0!App")
+                                .desired_width(f32::INFINITY),
+                            );
+                            if resp.changed() {
+                                let _ = self.config_mgr.save();
+                            }
+                            ui.end_row();
+                        });
+                    ui.label(
+                        egui::RichText::new("启动入口可填 MSIX 的 AppID，或 ChatGPT.exe 的完整路径")
+                            .size(12.0)
+                            .weak(),
+                    );
+                });
+            });
+        });
+
+        if do_add_history {
+            let input = self.codex_history_input.trim().to_string();
+            let source = self.codex_history_source_input.trim().to_string();
+            if input.is_empty() {
+                self.status = "❌ 请先粘贴要保存的 key".into();
+            } else if self.add_key_history(&input, &source) {
+                self.codex_history_input.clear();
+                self.codex_history_source_input.clear();
+            }
+        }
+        if do_save_old_history {
+            let key = self.config_mgr.data.global.codex_old_key.clone();
+            let source = {
+                let s = self.codex_history_source_input.trim();
+                if s.is_empty() { "oldkey".to_string() } else { s.to_string() }
+            };
+            if self.add_key_history(&key, &source) {
+                self.codex_history_source_input.clear();
+            }
+        }
+        if do_save_new_history {
+            let key = self.config_mgr.data.global.codex_new_key.clone();
+            let source = {
+                let s = self.codex_history_source_input.trim();
+                if s.is_empty() { "newkey".to_string() } else { s.to_string() }
+            };
+            if self.add_key_history(&key, &source) {
+                self.codex_history_source_input.clear();
+            }
+        }
+        if let Some(i) = fill_old {
+            if let Some(key) = self
+                .config_mgr
+                .data
+                .global
+                .codex_key_history
+                .get(i)
+                .map(|e| e.key.clone())
+            {
+                self.config_mgr.data.global.codex_old_key = key;
+                let _ = self.config_mgr.save();
+                self.status = "已从历史填入 oldkey".into();
+            }
+        }
+        if let Some(i) = fill_new {
+            if let Some(key) = self
+                .config_mgr
+                .data
+                .global
+                .codex_key_history
+                .get(i)
+                .map(|e| e.key.clone())
+            {
+                self.config_mgr.data.global.codex_new_key = key;
+                let _ = self.config_mgr.save();
+                self.status = "已从历史填入 newkey".into();
+            }
+        }
+        if let Some(i) = delete_history {
+            if i < self.config_mgr.data.global.codex_key_history.len() {
+                let removed = self.config_mgr.data.global.codex_key_history.remove(i);
+                self.codex_history_revealed.remove(&removed.key);
+                if self
+                    .codex_history_edit
+                    .as_ref()
+                    .map_or(false, |e| e.key == removed.key)
+                {
+                    self.codex_history_edit = None;
+                }
+                let _ = self.config_mgr.save();
+                self.status = format!("🗑 已删除历史 Key：{}", codex::mask_key(&removed.key));
+            }
+        }
+        if let Some(i) = start_source_edit {
+            let new_edit = self
+                .config_mgr
+                .data
+                .global
+                .codex_key_history
+                .get(i)
+                .map(|e| CodexHistoryEdit {
+                    key: e.key.clone(),
+                    source: e.source.clone(),
+                });
+            if let Some(edit) = new_edit {
+                self.codex_history_edit = Some(edit);
+            }
+        }
+        if save_source.is_some() {
+            if let Some(edit) = self.codex_history_edit.take() {
+                if let Some(entry) = self
+                    .config_mgr
+                    .data
+                    .global
+                    .codex_key_history
+                    .iter_mut()
+                    .find(|e| e.key == edit.key)
+                {
+                    entry.source = edit.source.trim().to_string();
+                }
+                let _ = self.config_mgr.save();
+                self.status = "✅ 来源/备注已保存".into();
+            }
+        }
+        if cancel_source_edit {
+            self.codex_history_edit = None;
+        }
+
+        if do_swap {
+            let old_empty = self.config_mgr.data.global.codex_old_key.trim().is_empty();
+            let new_empty = self.config_mgr.data.global.codex_new_key.trim().is_empty();
+            if old_empty && new_empty {
+                self.status = "oldkey / newkey 都为空，无需互换".into();
+            } else {
+                std::mem::swap(
+                    &mut self.config_mgr.data.global.codex_old_key,
+                    &mut self.config_mgr.data.global.codex_new_key,
+                );
+                match self.config_mgr.save() {
+                    Ok(()) => {
+                        self.status =
+                            "✅ 仅互换了输入框（auth.json 未改）；要真正换 Key 请点「🚀 关闭 ChatGPT → 换 Key → 重启」"
+                                .into()
+                    }
+                    Err(e) => self.status = format!("❌ 互换后保存失败：{}", e),
+                }
+            }
+        }
+
+        if do_save {
+            match self.config_mgr.save() {
+                Ok(()) => {
+                    self.status = format!("✅ 配置已保存：{}", self.config_mgr.config_path)
+                }
+                Err(e) => self.status = format!("❌ 保存失败：{}", e),
+            }
+        }
+
+        if do_read {
+            self.codex_refresh_current();
+            let reconciled = self.codex_sync_key_slots();
+            let mut filled_old = false;
+            if !reconciled && !self.codex_current_key.is_empty() {
+                let current = self.codex_current_key.clone();
+                if self.config_mgr.data.global.codex_old_key.trim() != current.as_str() {
+                    self.config_mgr.data.global.codex_old_key = current;
+                    filled_old = true;
+                    if let Err(e) = self.config_mgr.save() {
+                        self.status = format!("⚠ 读取后保存失败：{}", e);
+                    }
+                }
+            }
+            self.status = if !self.codex_current_key_err.is_empty() {
+                format!("读取失败：{}", self.codex_current_key_err)
+            } else if reconciled {
+                "已读取 auth.json；上次互换状态未保存，已自动校正 oldkey/newkey".to_string()
+            } else if filled_old {
+                "已读取 auth.json，并把当前 Key 填到 oldkey".to_string()
+            } else {
+                "auth.json 当前 Key 与 oldkey 一致".to_string()
+            };
+        }
+
+        if do_switch {
+            // 执行前先和 auth.json 对一次，避免 oldkey/newkey 陈旧导致空转
+            self.codex_refresh_current();
+            let corrected = self.codex_sync_key_slots();
+            let old_key = self.config_mgr.data.global.codex_old_key.trim().to_string();
+            let new_key = self.config_mgr.data.global.codex_new_key.trim().to_string();
+            if old_key.is_empty() {
+                self.status = "❌ 请先填写 oldkey（或点「读取」）".into();
+            } else if new_key.is_empty() {
+                self.status = "❌ 请填写 newkey".into();
+            } else if old_key == new_key {
+                self.status = "❌ oldkey 与 newkey 相同".into();
+            } else {
+                self.codex_confirm = Some(CodexConfirm::Switch);
+                self.status = if corrected {
+                    "等待确认：auth.json 已是 newkey，已自动互换 oldkey/newkey，将切回 oldkey".into()
+                } else {
+                    "等待确认：请检查 ChatGPT 是否正在思考中".into()
+                };
+            }
+        }
+
+        if do_restart {
+            self.codex_confirm = Some(CodexConfirm::Restart);
+            self.status = "等待确认：请检查 ChatGPT 是否正在思考中".into();
+        }
+    }
+
+    /// 添加一条历史 key（去重、最新在前、最多保留 50 条），返回是否新增
+    fn add_key_history(&mut self, key: &str, source: &str) -> bool {
+        let key = key.trim().to_string();
+        let source = source.trim().to_string();
+        if key.is_empty() {
+            self.status = "❌ 要保存的 key 为空".into();
+            return false;
+        }
+        if self
+            .config_mgr
+            .data
+            .global
+            .codex_key_history
+            .iter()
+            .any(|e| e.key == key)
+        {
+            self.status = "该 key 已在历史记录中".into();
+            return false;
+        }
+        self.config_mgr
+            .data
+            .global
+            .codex_key_history
+            .insert(0, config::CodexKeyEntry { key, source });
+        self.config_mgr.data.global.codex_key_history.truncate(50);
+        match self.config_mgr.save() {
+            Ok(()) => {
+                self.status = "✅ 已保存到历史 Key".into();
+                true
+            }
+            Err(e) => {
+                self.status = format!("❌ 保存失败：{}", e);
+                true
+            }
+        }
+    }
+
+    /// 执行前的确认弹窗：避免在 ChatGPT 生成回复时被直接关掉
+    fn ui_codex_confirm(&mut self, ctx: &egui::Context) {
+        let Some(kind) = self.codex_confirm else {
+            return;
+        };
+        let mut confirm = false;
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+        egui::Window::new("请确认")
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new("请检查 ChatGPT 程序是否在思考中。").size(15.0),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "如果正在生成回复，重启会中断当前输出。建议等它结束后再继续。",
+                    )
+                    .size(12.0)
+                    .weak(),
+                );
+                ui.add_space(6.0);
+                let detail = match kind {
+                    CodexConfirm::Switch => {
+                        "确认后将：关闭 ChatGPT → 备份并替换 auth.json → 互换 oldkey/newkey → 重新拉起 ChatGPT。"
+                            .to_string()
+                    }
+                    CodexConfirm::Restart => {
+                        "确认后将：关闭 ChatGPT → 重新拉起 ChatGPT（不修改 auth.json）。"
+                            .to_string()
+                    }
+                    CodexConfirm::Model(model) => format!(
+                        "确认后将：关闭 ChatGPT（若在运行）→ 备份现有 config.toml → 用 {} 覆盖 ~/.codex/config.toml → 重新拉起 ChatGPT。",
+                        model.template_file()
+                    ),
+                };
+                ui.label(egui::RichText::new(detail).size(12.0).weak());
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("确认启动").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if confirm {
+            self.codex_confirm = None;
+            match kind {
+                CodexConfirm::Switch => self.start_codex_switch(ctx),
+                CodexConfirm::Restart => self.start_codex_restart(ctx),
+                CodexConfirm::Model(model) => self.start_codex_model(model, ctx),
+            }
+        } else if cancel {
+            self.codex_confirm = None;
+            self.status = "已取消".into();
+        }
+    }
+
+    fn start_codex_restart(&mut self, ctx: &egui::Context) {
+        if self.codex_running || self.codex_model_running {
+            return;
+        }
+        let process_name = self.config_mgr.data.global.codex_process_name.clone();
+        let app_id = self.config_mgr.data.global.codex_app_id.clone();
+
+        let (tx, rx) = std::sync::mpsc::channel::<codex::Event>();
+        self.codex_rx = Some(rx);
+        self.codex_running = true;
+        self.codex_log.clear();
+        self.codex_log
+            .push("开始重启 ChatGPT（不换 Key）…".to_string());
+
+        std::thread::spawn(move || {
+            let mut send = |msg: String| {
+                let _ = tx.send(codex::Event::Log(msg));
+            };
+            let outcome = codex::run_restart(&process_name, &app_id, &mut send);
+            let _ = tx.send(codex::Event::Done(outcome));
+        });
+
+        self.status = "正在重启 ChatGPT…".into();
+        ctx.request_repaint();
+    }
+
+    fn codex_refresh_current(&mut self) {
+        match codex::read_current_key(&self.config_mgr.data.global.codex_auth_path) {
+            Ok(key) => {
+                self.codex_current_key = key;
+                self.codex_current_key_err.clear();
+            }
+            Err(e) => {
+                self.codex_current_key.clear();
+                self.codex_current_key_err = e;
+            }
+        }
+    }
+
+    /// 用 auth.json 的当前 Key 校正 oldkey/newkey。
+    /// 场景：上一次互换已完成（auth.json 已是 newkey），但界面状态没来得及保存。
+    fn codex_sync_key_slots(&mut self) -> bool {
+        let current = self.codex_current_key.trim().to_string();
+        if current.is_empty() {
+            return false;
+        }
+        let changed = config::reconcile_codex_key_slots(
+            &mut self.config_mgr.data.global.codex_old_key,
+            &mut self.config_mgr.data.global.codex_new_key,
+            &current,
+        );
+        if changed {
+            match self.config_mgr.save() {
+                Ok(()) => {
+                    self.codex_log
+                        .push("ℹ auth.json 已是 newkey，已自动互换 oldkey/newkey".to_string());
+                    self.status = "已按 auth.json 自动校正 oldkey / newkey".into();
+                }
+                Err(e) => self
+                    .codex_log
+                    .push(format!("⚠ 校正 oldkey/newkey 后保存失败：{}", e)),
+            }
+        }
+        changed
+    }
+
+    fn start_codex_switch(&mut self, ctx: &egui::Context) {
+        if self.codex_running || self.codex_model_running {
+            return;
+        }
+        let old_key = self.config_mgr.data.global.codex_old_key.trim().to_string();
+        let new_key = self.config_mgr.data.global.codex_new_key.trim().to_string();
+        if old_key.is_empty() {
+            self.status = "❌ 请先填写 oldkey（或点「读取」）".into();
+            return;
+        }
+        if new_key.is_empty() {
+            self.status = "❌ 请填写 newkey".into();
+            return;
+        }
+        if old_key == new_key {
+            self.status = "❌ oldkey 与 newkey 相同".into();
+            return;
+        }
+
+        let backup_dir = std::path::Path::new(&self.config_mgr.config_path)
+            .parent()
+            .map(|p| p.join("backup"))
+            .unwrap_or_else(|| std::path::PathBuf::from("backup"));
+
+        let req = codex::Request {
+            auth_path: self.config_mgr.data.global.codex_auth_path.clone(),
+            process_name: self.config_mgr.data.global.codex_process_name.clone(),
+            app_id: self.config_mgr.data.global.codex_app_id.clone(),
+            backup_dir,
+            old_key,
+            new_key,
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel::<codex::Event>();
+        self.codex_rx = Some(rx);
+        self.codex_running = true;
+        self.codex_log.clear();
+        self.codex_log.push("开始执行…".to_string());
+
+        let config_path = self.config_mgr.config_path.clone();
+        std::thread::spawn(move || {
+            let mut send = |msg: String| {
+                let _ = tx.send(codex::Event::Log(msg));
+            };
+            let outcome = codex::run_switch(&req, &mut send);
+            // 互换结果直接落盘，不依赖窗口是否可见 / 是否还在轮询
+            if outcome.success && outcome.key_changed {
+                if let Err(e) =
+                    config::set_codex_key_slots(&config_path, &outcome.new_used, &outcome.old_used)
+                {
+                    let _ = tx.send(codex::Event::Log(format!(
+                        "⚠ 后台保存 oldkey/newkey 失败：{}",
+                        e
+                    )));
+                }
+            }
+            let _ = tx.send(codex::Event::Done(outcome));
+        });
+
+        self.status = "正在执行：关闭 ChatGPT → 替换 Key → 重启…".into();
+        ctx.request_repaint();
+    }
+
+    fn poll_codex_events(&mut self, ctx: &egui::Context) {
+        if self.codex_rx.is_none() {
+            return;
+        }
+
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = self.codex_rx.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut finished: Option<codex::Outcome> = None;
+        for ev in events {
+            match ev {
+                codex::Event::Log(msg) => self.codex_log.push(msg),
+                codex::Event::Done(outcome) => finished = Some(outcome),
+            }
+        }
+
+        if let Some(outcome) = finished {
+            self.codex_rx = None;
+            self.codex_running = false;
+            self.codex_log = outcome.log;
+            if outcome.success {
+                if outcome.key_changed {
+                    // 按实际使用过的 key 互换：oldkey = 刚写入的 key，newkey = 原来的 key
+                    self.config_mgr.data.global.codex_old_key = outcome.new_used;
+                    self.config_mgr.data.global.codex_new_key = outcome.old_used;
+                    if let Err(e) = self.config_mgr.save() {
+                        self.codex_log
+                            .push(format!("⚠ 保存 oldkey/newkey 失败：{}", e));
+                    }
+                    self.codex_refresh_current();
+                }
+                self.status = if outcome.key_changed {
+                    if outcome.launch_ok {
+                        "✅ 已换 Key 并重启 ChatGPT".into()
+                    } else {
+                        "⚠ Key 已切换，但 ChatGPT 启动未确认".into()
+                    }
+                } else {
+                    "✅ ChatGPT 已重启（未修改 auth.json）".into()
+                };
+            } else {
+                self.codex_refresh_current();
+                self.status = if outcome.key_changed {
+                    "❌ 换 Key 失败，详见执行日志".into()
+                } else {
+                    "❌ 重启失败，详见执行日志".into()
+                };
+            }
+        } else if disconnected {
+            self.codex_rx = None;
+            self.codex_running = false;
+            self.codex_log.push("❌ 后台任务异常结束".into());
+            self.status = "❌ 后台任务异常结束".into();
+        }
+
+        if self.codex_running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
+    }
+
+    // ── Codex 换模型 UI ──────────────────────────────────────────────────────
+
+    fn ui_codex_model(&mut self, ctx: &egui::Context) {
+        if !self.codex_model_auto_loaded {
+            self.codex_model_auto_loaded = true;
+            self.codex_model_refresh_current();
+            self.refresh_codex_model_templates();
+        }
+
+        let mut do_refresh = false;
+        let mut ask: Option<codex_model::ModelKind> = None;
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading("Codex 换模型");
+                ui.label(
+                    egui::RichText::new(
+                        "关闭 ChatGPT 桌面版 → 用模板覆盖 ~/.codex/config.toml → 重新拉起 ChatGPT。\
+                         切换只改 config.toml，不修改 auth.json。",
+                    )
+                    .size(13.0)
+                    .weak(),
+                );
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    ui.label("当前生效模型：");
+                    if !self.codex_model_current.is_empty() {
+                        ui.label(
+                            egui::RichText::new(self.codex_model_current.as_str())
+                                .monospace()
+                                .strong(),
+                        );
+                    } else if !self.codex_model_current_err.is_empty() {
+                        ui.label(
+                            egui::RichText::new(self.codex_model_current_err.as_str())
+                                .small()
+                                .weak(),
+                        );
+                    } else {
+                        ui.label(egui::RichText::new("（未读取）").weak());
+                    }
+                    if ui
+                        .button("🔄 刷新")
+                        .on_hover_text("重新读取 config.toml 与模板状态")
+                        .clicked()
+                    {
+                        do_refresh = true;
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(format!(
+                        "文件：{}",
+                        codex_model::resolve_config_path(
+                            &self.config_mgr.data.global.codex_config_path
+                        )
+                        .display()
+                    ))
+                    .small()
+                    .weak(),
+                );
+
+                ui.add_space(10.0);
+                ui.separator();
+
+                let can_start = !self.codex_running
+                    && !self.codex_model_running
+                    && self.codex_confirm.is_none();
+                let templates = self.codex_model_templates.clone();
+                ui.columns(2, |columns| {
+                    for (index, info) in templates.iter().enumerate() {
+                        let Some(column) = columns.get_mut(index) else {
+                            continue;
+                        };
+                        column.group(|ui| {
+                            ui.set_min_width(260.0);
+                            ui.heading(info.kind.label());
+                            if info.model.is_empty() {
+                                ui.label(egui::RichText::new("模板未读取").small().weak());
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(format!("model：{}", info.model)).small(),
+                                );
+                            }
+                            if !info.path.as_os_str().is_empty() {
+                                let file_name = info
+                                    .path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| info.path.display().to_string());
+                                ui.label(
+                                    egui::RichText::new(format!("模板：{}", file_name))
+                                        .small()
+                                        .weak(),
+                                )
+                                .on_hover_text(info.path.display().to_string());
+                            }
+                            if !info.warning.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!("⚠ {}", info.warning))
+                                        .small()
+                                        .color(egui::Color32::from_rgb(200, 80, 40)),
+                                );
+                            }
+                            ui.add_space(4.0);
+                            let button = egui::Button::new(
+                                egui::RichText::new(format!(
+                                    "🚀 使用 {} 模型启动",
+                                    info.kind.label()
+                                ))
+                                .strong(),
+                            )
+                            .min_size(egui::vec2(ui.available_width(), 42.0));
+                            if ui.add_enabled(can_start, button).clicked() {
+                                ask = Some(info.kind);
+                            }
+                            ui.label(
+                                egui::RichText::new("关闭 ChatGPT → 覆盖 config.toml → 重启")
+                                    .small()
+                                    .weak(),
+                            );
+                        });
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "模板以程序目录（exe 同级）的 config.gpt.toml / config.deepseek.toml 为准，\
+                         找不到时回退到 ~/.codex/ 下的同名文件。",
+                    )
+                    .size(12.0)
+                    .weak(),
+                );
+                ui.label(
+                    egui::RichText::new("覆盖前会把原 config.toml 备份到程序目录下的 backup/")
+                        .size(12.0)
+                        .weak(),
+                );
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("执行日志").strong());
+                    if self.codex_model_running {
+                        ui.add(egui::Spinner::new());
+                        ui.label("执行中…");
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if self.codex_model_log.is_empty() {
+                            ui.label(egui::RichText::new("（尚未执行）").weak());
+                        }
+                        for line in &self.codex_model_log {
+                            ui.label(egui::RichText::new(line).monospace().small());
+                        }
+                    });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.collapsing("⚙ 高级设置", |ui| {
+                    egui::Grid::new("codex_model_advanced")
+                        .num_columns(2)
+                        .spacing([8.0, 6.0])
+                        .min_col_width(80.0)
+                        .show(ui, |ui| {
+                            ui.label("config.toml:");
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.config_mgr.data.global.codex_config_path,
+                                )
+                                .hint_text("留空 = 用户目录\\.codex\\config.toml")
+                                .desired_width(f32::INFINITY),
+                            );
+                            if resp.changed() {
+                                let _ = self.config_mgr.save();
+                            }
+                            ui.end_row();
+                        });
+                    ui.label(
+                        egui::RichText::new(
+                            "进程名和启动入口沿用「Codex 换 Key」tab 里的高级设置。",
+                        )
+                        .size(12.0)
+                        .weak(),
+                    );
+                });
+            });
+        });
+
+        if do_refresh {
+            self.codex_model_refresh_current();
+            self.refresh_codex_model_templates();
+            self.status = "已刷新 config.toml / 模板状态".into();
+        }
+        if let Some(kind) = ask {
+            self.codex_confirm = Some(CodexConfirm::Model(kind));
+            self.status = format!("等待确认：将切换到 {} 模型", kind.label());
+        }
+    }
+
+    fn codex_model_refresh_current(&mut self) {
+        match codex_model::current_model(&self.config_mgr.data.global.codex_config_path) {
+            Ok(model) => {
+                self.codex_model_current = model;
+                self.codex_model_current_err.clear();
+            }
+            Err(e) => {
+                self.codex_model_current.clear();
+                self.codex_model_current_err = e;
+            }
+        }
+    }
+
+    fn refresh_codex_model_templates(&mut self) {
+        self.codex_model_templates = codex_model::ModelKind::ALL
+            .iter()
+            .copied()
+            .map(codex_model::inspect_template)
+            .collect();
+    }
+
+    fn start_codex_model(&mut self, kind: codex_model::ModelKind, ctx: &egui::Context) {
+        if self.codex_model_running || self.codex_running {
+            return;
+        }
+
+        let backup_dir = std::path::Path::new(&self.config_mgr.config_path)
+            .parent()
+            .map(|p| p.join("backup"))
+            .unwrap_or_else(|| std::path::PathBuf::from("backup"));
+        let config_path = self.config_mgr.data.global.codex_config_path.clone();
+        let process_name = self.config_mgr.data.global.codex_process_name.clone();
+        let app_id = self.config_mgr.data.global.codex_app_id.clone();
+
+        let (tx, rx) = std::sync::mpsc::channel::<codex_model::Event>();
+        self.codex_model_rx = Some(rx);
+        self.codex_model_running = true;
+        self.codex_model_log.clear();
+        self.codex_model_log
+            .push(format!("开始切换到 {} 模型…", kind.label()));
+
+        std::thread::spawn(move || {
+            let mut send = |msg: String| {
+                let _ = tx.send(codex_model::Event::Log(msg));
+            };
+            let outcome = codex_model::run_switch(
+                kind,
+                &config_path,
+                &process_name,
+                &app_id,
+                &backup_dir,
+                &mut send,
+            );
+            let _ = tx.send(codex_model::Event::Done(outcome));
+        });
+
+        self.status = format!("正在切换到 {} 模型…", kind.label());
+        ctx.request_repaint();
+    }
+
+    fn poll_codex_model_events(&mut self, ctx: &egui::Context) {
+        if self.codex_model_rx.is_none() {
+            return;
+        }
+
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = self.codex_model_rx.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut finished: Option<codex_model::Outcome> = None;
+        for ev in events {
+            match ev {
+                codex_model::Event::Log(msg) => self.codex_model_log.push(msg),
+                codex_model::Event::Done(outcome) => finished = Some(outcome),
+            }
+        }
+
+        if let Some(outcome) = finished {
+            self.codex_model_rx = None;
+            self.codex_model_running = false;
+            self.codex_model_log = outcome.log;
+            if outcome.success {
+                self.status = if outcome.launch_ok {
+                    format!("✅ 已切换到 {} 模型并重启 ChatGPT", outcome.model)
+                } else {
+                    format!("⚠ 已切换到 {} 模型，但 ChatGPT 启动未确认", outcome.model)
+                };
+            } else {
+                self.status = "❌ 换模型失败，详见执行日志".into();
+            }
+            self.codex_model_refresh_current();
+            self.refresh_codex_model_templates();
+        } else if disconnected {
+            self.codex_model_rx = None;
+            self.codex_model_running = false;
+            self.codex_model_log.push("❌ 后台任务异常结束".into());
+            self.status = "❌ 后台任务异常结束".into();
+        }
+
+        if self.codex_model_running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
+    }
 }
 
 // ── UI ────────────────────────────────────────────────────────────────────────
@@ -769,6 +2152,10 @@ impl eframe::App for LauncherApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
+
+        // ── Codex 后台任务事件 ─────────────────────────────────────────────
+        self.poll_codex_events(ctx);
+        self.poll_codex_model_events(ctx);
 
         // ── 首帧初始化托盘图标 ─────────────────────────────────────────────
         #[cfg(windows)]
@@ -883,6 +2270,8 @@ impl eframe::App for LauncherApp {
                 ui.separator();
                 ui.selectable_value(&mut self.active_tab, AppTab::ConfigManager, "AICLI启动");
                 ui.selectable_value(&mut self.active_tab, AppTab::Keychain, "密码助手");
+                ui.selectable_value(&mut self.active_tab, AppTab::Codex, "Codex 换 Key");
+                ui.selectable_value(&mut self.active_tab, AppTab::CodexModel, "Codex 换模型");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(if self.dark_mode { "☀" } else { "🌙" }).clicked() {
                         self.dark_mode = !self.dark_mode;
@@ -1269,7 +2658,16 @@ impl eframe::App for LauncherApp {
         AppTab::Keychain => {
             self.ui_keychain(ctx);
         }
+        AppTab::Codex => {
+            self.ui_codex(ctx);
+        }
+        AppTab::CodexModel => {
+            self.ui_codex_model(ctx);
+        }
         } // match active_tab
+
+        // 确认弹窗：无论当前在哪个 tab 都保持显示，直到确认或取消
+        self.ui_codex_confirm(ctx);
     }
 }
 
@@ -1737,18 +3135,7 @@ fn backup_to_directory(backup_dir: &std::path::Path, config_path: &str, keychain
     use std::path::Path;
     std::fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
 
-    let now: std::time::SystemTime = std::time::SystemTime::now();
-    let secs = now.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    // 简易 UTC 时间戳转本地日期时间（东八区 +8h）
-    let secs = secs + 8 * 3600;
-    let days = secs / 86400;
-    let day_secs = secs % 86400;
-    let h = day_secs / 3600;
-    let m = (day_secs % 3600) / 60;
-    let s = day_secs % 60;
-    // 从 1970-01-01 算天数 → 年月日
-    let (y, mo, d) = days_to_ymd(days);
-    let stamp = format!("{:04}{:02}{:02}_{:02}{:02}{:02}", y, mo, d, h, m, s);
+    let stamp = local_timestamp();
     let mut count = 0;
 
     for src_path in [config_path, keychain_path] {
@@ -1867,6 +3254,27 @@ fn open_backup_directory(config_path: &str, extra_backup_dir: Option<&str>) -> R
     Ok(format!("已打开：{}", opened.join(" 和 ")))
 }
 
+/// 本地时间戳 YYYYMMDD_HHMMSS（东八区），用于备份文件名
+pub(crate) fn local_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        + 8 * 3600;
+    let days = secs / 86400;
+    let day_secs = secs % 86400;
+    let (y, mo, d) = days_to_ymd(days);
+    format!(
+        "{:04}{:02}{:02}_{:02}{:02}{:02}",
+        y,
+        mo,
+        d,
+        day_secs / 3600,
+        (day_secs % 3600) / 60,
+        day_secs % 60
+    )
+}
+
 /// 从 Unix epoch 天数计算 (年, 月, 日)
 fn days_to_ymd(mut days: u64) -> (u64, u64, u64) {
     let mut y = 1970;
@@ -1892,4 +3300,21 @@ fn days_to_ymd(mut days: u64) -> (u64, u64, u64) {
 
 fn is_leap(y: u64) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+#[cfg(test)]
+mod ui_smoke_tests {
+    use super::*;
+
+    /// 在不需要真实窗口的情况下渲染一遍「Codex 换模型」tab，
+    /// 用来提前发现布局代码在运行时的 panic。
+    #[test]
+    fn codex_model_tab_renders_without_panic() {
+        let mut app = LauncherApp::new();
+        app.active_tab = AppTab::CodexModel;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.ui_codex_model(ctx);
+        });
+    }
 }

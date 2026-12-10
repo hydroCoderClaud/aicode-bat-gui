@@ -14,3 +14,6 @@ launcher_config.json
 # 系统文件
 .DS_Store
 Thumbs.db
+
+# 临时产物目录
+/temp/

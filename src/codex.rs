@@ -1,0 +1,612 @@
+// Codex（ChatGPT 桌面版）换 Key：关闭进程 → 修改 ~/.codex/auth.json → 重新拉起
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_PROCESS_NAME: &str = "ChatGPT.exe";
+pub const DEFAULT_APP_ID: &str = "OpenAI.Codex_2p2nqsd0c76g0!App";
+
+/// 后台线程 → UI 的事件
+pub enum Event {
+    Log(String),
+    Done(Outcome),
+}
+
+pub struct Outcome {
+    /// 操作是否成功（换 Key：auth.json 已写成 newkey；仅重启：ChatGPT 已重新拉起）
+    pub success: bool,
+    /// ChatGPT 是否确认重新启动
+    pub launch_ok: bool,
+    /// 本次是否修改了 auth.json（仅重启为 false，不互换 oldkey/newkey）
+    pub key_changed: bool,
+    pub log: Vec<String>,
+    pub old_used: String,
+    pub new_used: String,
+}
+
+pub struct Request {
+    pub auth_path: String,
+    pub process_name: String,
+    pub app_id: String,
+    pub backup_dir: PathBuf,
+    pub old_key: String,
+    pub new_key: String,
+}
+
+pub(crate) struct Logger<'a> {
+    progress: &'a mut dyn FnMut(String),
+    pub(crate) lines: Vec<String>,
+}
+
+impl<'a> Logger<'a> {
+    pub(crate) fn new(progress: &'a mut dyn FnMut(String)) -> Self {
+        Self {
+            progress,
+            lines: Vec::new(),
+        }
+    }
+
+    pub(crate) fn step(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        (self.progress)(msg.clone());
+        self.lines.push(msg);
+    }
+}
+
+// ── 路径 / 默认值 ───────────────────────────────────────────────────────────
+
+pub fn default_auth_path() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".codex")
+        .join("auth.json")
+}
+
+pub fn resolve_auth_path(configured: &str) -> PathBuf {
+    let configured = configured.trim();
+    if configured.is_empty() {
+        default_auth_path()
+    } else {
+        PathBuf::from(configured)
+    }
+}
+
+/// 只显示首尾，避免在界面上完整暴露 key
+pub fn mask_key(key: &str) -> String {
+    let key = key.trim();
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 12 {
+        return "*".repeat(chars.len().max(1));
+    }
+    let head: String = chars[..7].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{}…{}", head, tail)
+}
+
+// ── auth.json 读写 ──────────────────────────────────────────────────────────
+
+fn is_api_key_field(name: &str) -> bool {
+    name.eq_ignore_ascii_case("OPENAI_API_KEY") || name.eq_ignore_ascii_case("openai_api_key")
+}
+
+fn find_key_in_json(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if is_api_key_field(k) {
+                    if let Some(s) = v.as_str() {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+            map.values().find_map(find_key_in_json)
+        }
+        Value::Array(items) => items.iter().find_map(find_key_in_json),
+        _ => None,
+    }
+}
+
+/// 递归把所有与 old_key 完全相同的字符串替换成 new_key，返回替换次数
+fn replace_all_matches(value: &mut Value, old_key: &str, new_key: &str) -> usize {
+    match value {
+        Value::String(s) if s == old_key => {
+            *s = new_key.to_string();
+            1
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .map(|v| replace_all_matches(v, old_key, new_key))
+            .sum(),
+        Value::Object(map) => map
+            .values_mut()
+            .map(|v| replace_all_matches(v, old_key, new_key))
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// 兜底：直接写入 OPENAI_API_KEY 字段（值为任意字符串时）
+fn set_key_field(value: &mut Value, new_key: &str) -> bool {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if is_api_key_field(k) && v.is_string() {
+                    *v = Value::String(new_key.to_string());
+                    return true;
+                }
+            }
+            map.values_mut().any(|v| set_key_field(v, new_key))
+        }
+        Value::Array(items) => items.iter_mut().any(|v| set_key_field(v, new_key)),
+        _ => false,
+    }
+}
+
+fn read_auth_json(path: &Path) -> Result<Value, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("读取 {} 失败：{}", path.display(), e))?;
+    serde_json::from_str(&text)
+        .map_err(|e| format!("解析 {} 失败：{}", path.display(), e))
+}
+
+pub fn read_current_key(configured: &str) -> Result<String, String> {
+    let path = resolve_auth_path(configured);
+    if !path.exists() {
+        return Err(format!("未找到 {}", path.display()));
+    }
+    let root = read_auth_json(&path)?;
+    find_key_in_json(&root)
+        .ok_or_else(|| format!("{} 中没有找到 OPENAI_API_KEY", path.display()))
+}
+
+fn backup_auth(path: &Path, backup_dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(backup_dir)
+        .map_err(|e| format!("创建备份目录 {} 失败：{}", backup_dir.display(), e))?;
+    let dest = backup_dir.join(format!("{}_auth.json", crate::local_timestamp()));
+    std::fs::copy(path, &dest)
+        .map_err(|e| format!("备份 {} 失败：{}", path.display(), e))?;
+    Ok(dest)
+}
+
+fn write_auth_json(path: &Path, value: &Value) -> Result<(), String> {
+    let content = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("序列化 auth.json 失败：{}", e))?;
+    // 先写临时文件再覆盖，尽量避免写一半的文件损坏 auth.json
+    let tmp = path.with_extension("json.tmp-aicode");
+    std::fs::write(&tmp, content.as_bytes())
+        .map_err(|e| format!("写入 {} 失败：{}", tmp.display(), e))?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // 个别文件系统不允许覆盖式重命名，退回直接写入
+            std::fs::write(path, content.as_bytes())
+                .map_err(|e| format!("写入 {} 失败：{}", path.display(), e))?;
+            let _ = std::fs::remove_file(&tmp);
+            Ok(())
+        }
+    }
+}
+
+/// 把 newkey 写进 auth.json：先备份，替换后回读校验
+fn apply_key_change(
+    path: &Path,
+    backup_dir: &Path,
+    old_key: &str,
+    new_key: &str,
+    logger: &mut Logger,
+) -> Result<(), String> {
+    let mut root = read_auth_json(path)?;
+    let current = find_key_in_json(&root)
+        .ok_or_else(|| "auth.json 中没有找到 OPENAI_API_KEY".to_string())?;
+
+    if current == new_key {
+        logger.step("auth.json 已经是 newkey，跳过写入");
+        return Ok(());
+    }
+    if current != old_key {
+        logger.step(format!(
+            "⚠ auth.json 当前 key（{}）与 oldkey 不一致，将直接写入 newkey",
+            mask_key(&current)
+        ));
+    }
+
+    let backup = backup_auth(path, backup_dir)?;
+    logger.step(format!("已备份原文件 → {}", backup.display()));
+
+    let replaced = replace_all_matches(&mut root, old_key, new_key);
+    if replaced == 0 {
+        if set_key_field(&mut root, new_key) {
+            logger.step("没有与 oldkey 完全相同的值，已直接替换 OPENAI_API_KEY 字段");
+        } else {
+            return Err("auth.json 中没有可替换的 key 字段".to_string());
+        }
+    } else {
+        logger.step(format!("已替换 {} 处 key", replaced));
+    }
+
+    write_auth_json(path, &root)?;
+    let path_str = path.to_string_lossy().to_string();
+    let written = read_current_key(&path_str)?;
+    if written != new_key {
+        return Err("写入后回读校验失败：文件中的 key 与 newkey 不一致".to_string());
+    }
+    logger.step("✅ auth.json 已写入并校验通过");
+    Ok(())
+}
+
+// ── 进程控制（Windows）──────────────────────────────────────────────────────
+
+#[cfg(windows)]
+pub(crate) fn process_running(image: &str) -> bool {
+    let filter = format!("IMAGENAME eq {}", image);
+    match Command::new("tasklist")
+        .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+        .output()
+    {
+        Ok(out) => String::from_utf8_lossy(&out.stdout)
+            .to_lowercase()
+            .contains(&image.to_lowercase()),
+        Err(_) => false,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn stop_process(image: &str, logger: &mut Logger) -> Result<(), String> {
+    if !process_running(image) {
+        logger.step(format!("{} 未在运行，跳过关闭", image));
+        return Ok(());
+    }
+
+    logger.step(format!("正在关闭 {} 及其子进程…", image));
+    // 先温和关闭（WM_CLOSE），让程序自己收尾
+    let _ = Command::new("taskkill").args(["/IM", image, "/T"]).output();
+    let graceful_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < graceful_deadline {
+        if !process_running(image) {
+            logger.step("✅ ChatGPT 已退出");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    logger.step("温和关闭超时，改为强制结束…");
+    let out = Command::new("taskkill")
+        .args(["/F", "/T", "/IM", image])
+        .output()
+        .map_err(|e| format!("执行 taskkill 失败：{}", e))?;
+
+    let force_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < force_deadline {
+        if !process_running(image) {
+            logger.step("✅ ChatGPT 已强制退出");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if detail.is_empty() {
+        Err(format!("{} 仍在运行，无法安全修改 auth.json", image))
+    } else {
+        Err(format!("{} 仍在运行：{}", image, detail))
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn start_app(app: &str, image: &str, logger: &mut Logger) -> Result<(), String> {
+    logger.step("正在拉起 ChatGPT…");
+    let is_exe = app.to_lowercase().ends_with(".exe") && Path::new(app).is_file();
+    if is_exe {
+        Command::new(app)
+            .spawn()
+            .map_err(|e| format!("启动 {} 失败：{}", app, e))?;
+    } else {
+        let aumid = if app.is_empty() { DEFAULT_APP_ID } else { app };
+        let target = format!("shell:AppsFolder\\{}", aumid);
+        Command::new("explorer")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("调用 explorer 启动 ChatGPT 失败：{}", e))?;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if process_running(image) {
+            logger.step("✅ ChatGPT 已启动");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    Err("已发出启动命令，但 20 秒内未检测到 ChatGPT 进程".to_string())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn stop_process(_image: &str, _logger: &mut Logger) -> Result<(), String> {
+    Err("进程控制目前仅支持 Windows".to_string())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn start_app(_app: &str, _image: &str, _logger: &mut Logger) -> Result<(), String> {
+    Err("进程控制目前仅支持 Windows".to_string())
+}
+
+// ── 主流程 ──────────────────────────────────────────────────────────────────
+
+pub fn run_switch(req: &Request, progress: &mut dyn FnMut(String)) -> Outcome {
+    let mut logger = Logger {
+        progress,
+        lines: Vec::new(),
+    };
+    let old_key = req.old_key.trim().to_string();
+    let new_key = req.new_key.trim().to_string();
+    let path = resolve_auth_path(&req.auth_path);
+    let image = {
+        let s = req.process_name.trim();
+        if s.is_empty() { DEFAULT_PROCESS_NAME } else { s }
+    }
+    .to_string();
+    let app = {
+        let s = req.app_id.trim();
+        if s.is_empty() { DEFAULT_APP_ID } else { s }
+    }
+    .to_string();
+
+    macro_rules! done {
+        ($success:expr, $launch:expr) => {
+            return Outcome {
+                success: $success,
+                launch_ok: $launch,
+                key_changed: true,
+                log: logger.lines,
+                old_used: old_key.clone(),
+                new_used: new_key.clone(),
+            }
+        };
+    }
+
+    if old_key.is_empty() {
+        logger.step("❌ oldkey 为空，请先填写或点「读取」");
+        done!(false, false);
+    }
+    if new_key.is_empty() {
+        logger.step("❌ newkey 为空");
+        done!(false, false);
+    }
+    if old_key == new_key {
+        logger.step("❌ oldkey 与 newkey 相同，无需替换");
+        done!(false, false);
+    }
+    if !path.exists() {
+        logger.step(format!("❌ 未找到 {}", path.display()));
+        done!(false, false);
+    }
+
+    logger.step(format!("目标文件：{}", path.display()));
+    logger.step(format!("进程：{}，启动入口：{}", image, app));
+
+    #[cfg(not(windows))]
+    {
+        logger.step("❌ 关闭/拉起进程目前仅支持 Windows");
+        done!(false, false);
+    }
+
+    // 1) 关闭 ChatGPT（含 codex.exe 等子进程）
+    if let Err(e) = stop_process(&image, &mut logger) {
+        logger.step(format!("❌ {}", e));
+        done!(false, false);
+    }
+
+    // 2) 备份 + 替换 key
+    if let Err(e) = apply_key_change(&path, &req.backup_dir, &old_key, &new_key, &mut logger) {
+        logger.step(format!("❌ {}", e));
+        logger.step("正在重新拉起 ChatGPT（本次未改动 key）…");
+        let launch_ok = match start_app(&app, &image, &mut logger) {
+            Ok(()) => true,
+            Err(e2) => {
+                logger.step(format!("⚠ 重新拉起失败：{}", e2));
+                false
+            }
+        };
+        done!(false, launch_ok);
+    }
+
+    // 3) 重新拉起 ChatGPT
+    let launch_ok = match start_app(&app, &image, &mut logger) {
+        Ok(()) => true,
+        Err(e) => {
+            logger.step(format!("⚠ {}", e));
+            false
+        }
+    };
+
+    done!(true, launch_ok);
+}
+
+/// 只重启：关闭 ChatGPT 后重新拉起，不读取、不修改 auth.json，也不互换 key
+pub fn run_restart(
+    process_name: &str,
+    app_id: &str,
+    progress: &mut dyn FnMut(String),
+) -> Outcome {
+    let mut logger = Logger {
+        progress,
+        lines: Vec::new(),
+    };
+    let image = {
+        let s = process_name.trim();
+        if s.is_empty() { DEFAULT_PROCESS_NAME } else { s }
+    }
+    .to_string();
+    let app = {
+        let s = app_id.trim();
+        if s.is_empty() { DEFAULT_APP_ID } else { s }
+    }
+    .to_string();
+
+    macro_rules! done {
+        ($success:expr, $launch:expr) => {
+            return Outcome {
+                success: $success,
+                launch_ok: $launch,
+                key_changed: false,
+                log: logger.lines,
+                old_used: String::new(),
+                new_used: String::new(),
+            }
+        };
+    }
+
+    logger.step(format!("进程：{}，启动入口：{}", image, app));
+    logger.step("本次只重启，不修改 auth.json，也不互换 oldkey/newkey");
+
+    #[cfg(not(windows))]
+    {
+        logger.step("❌ 关闭/拉起进程目前仅支持 Windows");
+        done!(false, false);
+    }
+
+    if let Err(e) = stop_process(&image, &mut logger) {
+        logger.step(format!("❌ {}", e));
+        done!(false, false);
+    }
+
+    match start_app(&app, &image, &mut logger) {
+        Ok(()) => {
+            logger.step("✅ 重启完成（auth.json 未改动）");
+            done!(true, true);
+        }
+        Err(e) => {
+            logger.step(format!("❌ {}", e));
+            done!(false, false);
+        }
+    }
+}
+
+// ── 单元测试（不触碰真实 auth.json）────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("codex-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn finds_key_at_top_level() {
+        let value: Value = serde_json::from_str(r#"{"OPENAI_API_KEY":"sk-old"}"#).unwrap();
+        assert_eq!(find_key_in_json(&value).as_deref(), Some("sk-old"));
+    }
+
+    #[test]
+    fn finds_nested_key() {
+        let value: Value =
+            serde_json::from_str(r#"{"tokens":{"OPENAI_API_KEY":"sk-nested"}}"#).unwrap();
+        assert_eq!(find_key_in_json(&value).as_deref(), Some("sk-nested"));
+    }
+
+    #[test]
+    fn replaces_exact_matches_only() {
+        let mut value: Value = serde_json::from_str(
+            r#"{"OPENAI_API_KEY":"sk-old","other":"sk-old","keep":"sk-older"}"#,
+        )
+        .unwrap();
+        assert_eq!(replace_all_matches(&mut value, "sk-old", "sk-new"), 2);
+        assert_eq!(value["other"], "sk-new");
+        assert_eq!(value["keep"], "sk-older");
+    }
+
+    #[test]
+    fn falls_back_to_key_field() {
+        let mut value: Value =
+            serde_json::from_str(r#"{"OPENAI_API_KEY":"sk-something-else"}"#).unwrap();
+        assert_eq!(replace_all_matches(&mut value, "sk-old", "sk-new"), 0);
+        assert!(set_key_field(&mut value, "sk-new"));
+        assert_eq!(value["OPENAI_API_KEY"], "sk-new");
+    }
+
+    #[test]
+    fn read_and_write_round_trip() {
+        let dir = temp_dir();
+        let path = dir.join("auth.json");
+        std::fs::write(&path, "{\n  \"OPENAI_API_KEY\": \"sk-old\"\n}").unwrap();
+
+        assert_eq!(read_current_key(path.to_str().unwrap()).unwrap(), "sk-old");
+
+        let mut root = read_auth_json(&path).unwrap();
+        replace_all_matches(&mut root, "sk-old", "sk-new");
+        write_auth_json(&path, &root).unwrap();
+
+        assert_eq!(read_current_key(path.to_str().unwrap()).unwrap(), "sk-new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn masks_keys() {
+        assert_eq!(mask_key("sk-1234567890abcdef"), "sk-1234…cdef");
+        assert_eq!(mask_key("short"), "*****");
+    }
+
+    /// 手动验证：编译一个空转的假 ChatGPT.exe，验证关闭/重启链路。
+    /// 运行：cargo test -- --ignored --nocapture
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "manual live test: spawns and kills a dummy process"]
+    fn live_switch_with_dummy_process() {
+        let dir = temp_dir();
+        let exe = dir.join("FakeChatGPT.exe");
+        let src = dir.join("dummy.rs");
+        std::fs::write(
+            &src,
+            "fn main() { std::thread::sleep(std::time::Duration::from_secs(120)); }",
+        )
+        .unwrap();
+        let status = Command::new("rustc")
+            .args(["--edition", "2021", "-O", "-o"])
+            .arg(&exe)
+            .arg(&src)
+            .status()
+            .expect("rustc 不可用");
+        assert!(status.success(), "假进程编译失败");
+
+        let mut dummy = Command::new(&exe).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(process_running("FakeChatGPT.exe"), "假进程没有起来");
+
+        let auth = dir.join("auth.json");
+        std::fs::write(&auth, "{\n  \"OPENAI_API_KEY\": \"sk-old\"\n}").unwrap();
+
+        let req = Request {
+            auth_path: auth.to_string_lossy().to_string(),
+            process_name: "FakeChatGPT.exe".to_string(),
+            app_id: exe.to_string_lossy().to_string(),
+            backup_dir: dir.join("backup"),
+            old_key: "sk-old".to_string(),
+            new_key: "sk-new".to_string(),
+        };
+
+        let mut lines = Vec::new();
+        let outcome = run_switch(&req, &mut |m| lines.push(m));
+        assert!(outcome.success, "执行失败：{:?}", outcome.log);
+        assert!(outcome.launch_ok, "未能拉起假进程：{:?}", outcome.log);
+        assert_eq!(read_current_key(&req.auth_path).unwrap(), "sk-new");
+        assert!(process_running("FakeChatGPT.exe"));
+
+        // 仅重启：不换 key，auth.json 保持 sk-new
+        let mut restart_log = Vec::new();
+        let restarted =
+            run_restart("FakeChatGPT.exe", &req.app_id, &mut |m| restart_log.push(m));
+        assert!(restarted.success, "仅重启失败：{:?}", restarted.log);
+        assert!(!restarted.key_changed);
+        assert_eq!(read_current_key(&req.auth_path).unwrap(), "sk-new");
+
+        let _ = dummy.wait();
+        let _ = Command::new("taskkill")
+            .args(["/F", "/IM", "FakeChatGPT.exe"])
+            .output();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
