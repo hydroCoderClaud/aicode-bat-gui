@@ -133,12 +133,14 @@ fn load_cjk_font(ctx: &egui::Context) {
 
 // ── 应用状态 ──────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum CodexConfirm {
     Switch,
     Restart,
     Restore,
     Model(codex_model::ModelKind),
+    /// 还原到某一次「换模型」之前的配置
+    ModelRestore(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -149,13 +151,12 @@ enum AppTab {
     CodexModel,
 }
 
-/// 「Codex 换模型」暂时下线。
+/// 「Codex 换模型」页签开关。
 ///
-/// 功能未完成且存在风险：以模板整文件覆盖 `~/.codex/config.toml` 会连带抹掉用户的
-/// `[projects.*]` 信任记录、MCP 等自定义配置；没有恢复备份的入口；DeepSeek 模板里的
-/// API Key 会被明文复制进 config.toml；进程按名字强杀也可能误伤。
-/// 代码与单测保留以便后续重做，修好并补齐回滚/合并逻辑后再改回 true。
-const ENABLE_CODEX_MODEL: bool = false;
+/// 现在的实现已改为**合并写入**：只改 model / model_provider / model_catalog_json /
+/// [model_providers.deepseek]，其余配置原样保留；每次切换前会把 config.toml、models.json、
+/// auth.json 一起备份到 <程序目录>/backup/codex_model/<时间戳>/，并在页面里提供还原入口。
+const ENABLE_CODEX_MODEL: bool = true;
 
 struct LauncherApp {
     active_tab:     AppTab,
@@ -1476,7 +1477,7 @@ impl LauncherApp {
 
     /// 执行前的确认弹窗：避免在 ChatGPT 生成回复时被直接关掉
     fn ui_codex_confirm(&mut self, ctx: &egui::Context) {
-        let Some(kind) = self.codex_confirm else {
+        let Some(kind) = self.codex_confirm.clone() else {
             return;
         };
         let mut confirm = false;
@@ -1489,12 +1490,14 @@ impl LauncherApp {
             })
             .unwrap_or_default();
 
+        let kind_for_ui = kind.clone();
         egui::Window::new("请确认")
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .collapsible(false)
             .resizable(false)
             .movable(false)
             .show(ctx, |ui| {
+                let kind = &kind_for_ui;
                 ui.set_width(420.0);
                 ui.add_space(2.0);
                 ui.label(
@@ -1526,8 +1529,12 @@ impl LauncherApp {
                         }
                     ),
                     CodexConfirm::Model(model) => format!(
-                        "确认后将：关闭 ChatGPT（若在运行）→ 备份现有 config.toml → 用 {} 覆盖 ~/.codex/config.toml → 重新拉起 ChatGPT。",
+                        "确认后将：备份 config.toml / models.json / auth.json → 关闭 ChatGPT（会中断正在生成的回复，历史会话不受影响）→ 合并写入模型配置（其余配置原样保留）→ 重新拉起 ChatGPT。\n使用 {}。",
                         model.template_file()
+                    ),
+                    CodexConfirm::ModelRestore(stamp) => format!(
+                        "确认后将：备份当前 config.toml → 关闭 ChatGPT → 用 {} 的配置覆盖 config.toml → 重新拉起 ChatGPT。",
+                        stamp
                     ),
                 };
                 ui.label(egui::RichText::new(detail).size(12.0).weak());
@@ -1544,11 +1551,12 @@ impl LauncherApp {
 
         if confirm {
             self.codex_confirm = None;
-            match kind {
+            match kind.clone() {
                 CodexConfirm::Switch => self.start_codex_switch(ctx),
                 CodexConfirm::Restart => self.start_codex_restart(ctx),
                 CodexConfirm::Restore => self.start_codex_restore(ctx),
                 CodexConfirm::Model(model) => self.start_codex_model(model, ctx),
+                CodexConfirm::ModelRestore(stamp) => self.start_codex_model_restore(&stamp, ctx),
             }
         } else if cancel {
             self.codex_confirm = None;
@@ -1816,6 +1824,7 @@ impl LauncherApp {
 
         let mut do_refresh = false;
         let mut ask: Option<codex_model::ModelKind> = None;
+        let mut ask_restore: Option<String> = None;
 
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1882,25 +1891,34 @@ impl LauncherApp {
                         column.group(|ui| {
                             ui.set_min_width(260.0);
                             ui.heading(info.kind.label());
-                            if info.model.is_empty() {
-                                ui.label(egui::RichText::new("模板未读取").small().weak());
+                            if info.kind.needs_template() {
+                                if info.model.is_empty() {
+                                    ui.label(egui::RichText::new("模板未读取").small().weak());
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(format!("model：{}", info.model)).small(),
+                                    );
+                                }
+                                if !info.path.as_os_str().is_empty() {
+                                    let file_name = info
+                                        .path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| info.path.display().to_string());
+                                    ui.label(
+                                        egui::RichText::new(format!("模板：{}", file_name))
+                                            .small()
+                                            .weak(),
+                                    )
+                                    .on_hover_text(info.path.display().to_string());
+                                }
                             } else {
+                                // GPT 不需要模板：切回时自动恢复切换前的模型名
                                 ui.label(
-                                    egui::RichText::new(format!("model：{}", info.model)).small(),
-                                );
-                            }
-                            if !info.path.as_os_str().is_empty() {
-                                let file_name = info
-                                    .path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| info.path.display().to_string());
-                                ui.label(
-                                    egui::RichText::new(format!("模板：{}", file_name))
+                                    egui::RichText::new("无需模板：自动恢复切换前的模型")
                                         .small()
                                         .weak(),
-                                )
-                                .on_hover_text(info.path.display().to_string());
+                                );
                             }
                             if !info.warning.is_empty() {
                                 ui.label(
@@ -1921,11 +1939,12 @@ impl LauncherApp {
                             if ui.add_enabled(can_start, button).clicked() {
                                 ask = Some(info.kind);
                             }
-                            ui.label(
-                                egui::RichText::new("关闭 ChatGPT → 覆盖 config.toml → 重启")
-                                    .small()
-                                    .weak(),
-                            );
+                            let hint = if info.kind.needs_template() {
+                                "备份 → 关闭 ChatGPT → 合并写入 → 重启"
+                            } else {
+                                "备份 → 关闭 ChatGPT → 恢复切换前模型 → 重启"
+                            };
+                            ui.label(egui::RichText::new(hint).small().weak());
                         });
                     }
                 });
@@ -1933,17 +1952,63 @@ impl LauncherApp {
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(
-                        "模板以程序目录（exe 同级）的 config.gpt.toml / config.deepseek.toml 为准，\
-                         找不到时回退到 ~/.codex/ 下的同名文件。",
+                        "只合并写入 model / model_provider / model_catalog_json / [model_providers.deepseek]，\
+                         [projects.*]、[mcp_servers.*]、[plugins.*] 等其余配置与历史会话都不受影响。\
+                         GPT 模板不再参与写入，切回 GPT 会自动恢复切换前的模型。",
                     )
                     .size(12.0)
                     .weak(),
                 );
                 ui.label(
-                    egui::RichText::new("覆盖前会把原 config.toml 备份到程序目录下的 backup/")
-                        .size(12.0)
-                        .weak(),
+                    egui::RichText::new(format!(
+                        "每次切换前会把 config.toml、models.json、auth.json 一起备份到 {}",
+                        codex_model::snapshot_root(&self.codex_backup_dir()).display()
+                    ))
+                    .size(12.0)
+                    .weak(),
                 );
+
+                // ── 还原到某次切换前的配置 ──────────────────────────────────
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(egui::RichText::new("↩ 还原到切换前的配置").strong());
+                let snapshots =
+                    codex_model::list_snapshots(&codex_model::snapshot_root(&self.codex_backup_dir()));
+                if snapshots.is_empty() {
+                    ui.label(egui::RichText::new("（还没有备份）").small().weak());
+                } else {
+                    ui.label(
+                        egui::RichText::new("点「还原」会用该备份覆盖当前 config.toml 并重启 ChatGPT。")
+                            .size(12.0)
+                            .weak(),
+                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt("codex_model_snapshots")
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            for snap in snapshots.iter().take(10) {
+                                ui.horizontal(|ui| {
+                                    let desc = if snap.from_model.is_empty() {
+                                        snap.stamp.clone()
+                                    } else {
+                                        format!("{}  ·  {} → {}", snap.stamp, snap.from_model, snap.to_model)
+                                    };
+                                    ui.label(egui::RichText::new(desc).monospace().small());
+                                    if ui
+                                        .add_enabled(can_start, egui::Button::new("还原"))
+                                        .on_hover_text(format!(
+                                            "目录：{}\n包含：{}",
+                                            snap.dir.display(),
+                                            snap.files.join("、")
+                                        ))
+                                        .clicked()
+                                    {
+                                        ask_restore = Some(snap.stamp.clone());
+                                    }
+                                });
+                            }
+                        });
+                }
 
                 ui.add_space(6.0);
                 ui.separator();
@@ -2007,6 +2072,10 @@ impl LauncherApp {
             self.codex_confirm = Some(CodexConfirm::Model(kind));
             self.status = format!("等待确认：将切换到 {} 模型", kind.label());
         }
+        if let Some(stamp) = ask_restore {
+            self.codex_confirm = Some(CodexConfirm::ModelRestore(stamp.clone()));
+            self.status = format!("等待确认：将还原到 {} 的配置", stamp);
+        }
     }
 
     fn codex_model_refresh_current(&mut self) {
@@ -2069,6 +2138,52 @@ impl LauncherApp {
         ctx.request_repaint();
     }
 
+    /// 还原到某一次「换模型」之前的配置
+    fn start_codex_model_restore(&mut self, stamp: &str, ctx: &egui::Context) {
+        if self.codex_model_running || self.codex_running {
+            return;
+        }
+
+        let backup_dir = self.codex_backup_dir();
+        let root = codex_model::snapshot_root(&backup_dir);
+        let Some(snapshot) = codex_model::list_snapshots(&root)
+            .into_iter()
+            .find(|s| s.stamp == stamp)
+        else {
+            self.status = format!("❌ 找不到 {} 的备份，请刷新后重试", stamp);
+            return;
+        };
+
+        let config_path = self.config_mgr.data.global.codex_config_path.clone();
+        let process_name = self.config_mgr.data.global.codex_process_name.clone();
+        let app_id = self.config_mgr.data.global.codex_app_id.clone();
+
+        let (tx, rx) = std::sync::mpsc::channel::<codex_model::Event>();
+        self.codex_model_rx = Some(rx);
+        self.codex_model_running = true;
+        self.codex_model_log.clear();
+        self.codex_model_log
+            .push(format!("开始还原 {} 的配置…", stamp));
+
+        std::thread::spawn(move || {
+            let mut send = |msg: String| {
+                let _ = tx.send(codex_model::Event::Log(msg));
+            };
+            let outcome = codex_model::run_restore_snapshot(
+                &snapshot.dir,
+                &config_path,
+                &process_name,
+                &app_id,
+                &backup_dir,
+                &mut send,
+            );
+            let _ = tx.send(codex_model::Event::Done(outcome));
+        });
+
+        self.status = format!("正在还原 {} 的配置…", stamp);
+        ctx.request_repaint();
+    }
+
     fn poll_codex_model_events(&mut self, ctx: &egui::Context) {
         if self.codex_model_rx.is_none() {
             return;
@@ -2102,13 +2217,28 @@ impl LauncherApp {
             self.codex_model_running = false;
             self.codex_model_log = outcome.log;
             if outcome.success {
-                self.status = if outcome.launch_ok {
+                self.status = if outcome.restored {
+                    if outcome.launch_ok {
+                        format!("✅ 已还原到 {} 并重启 ChatGPT", outcome.model)
+                    } else {
+                        format!("⚠ 已还原到 {}，但 ChatGPT 启动未确认", outcome.model)
+                    }
+                } else if outcome.launch_ok {
                     format!("✅ 已切换到 {} 模型并重启 ChatGPT", outcome.model)
                 } else {
                     format!("⚠ 已切换到 {} 模型，但 ChatGPT 启动未确认", outcome.model)
                 };
             } else {
-                self.status = "❌ 换模型失败，详见执行日志".into();
+                let backup_hint = outcome
+                    .backup_dir
+                    .as_ref()
+                    .map(|d| format!("（切换前备份：{}）", d.display()))
+                    .unwrap_or_default();
+                self.status = if outcome.restored {
+                    format!("❌ 还原失败，详见执行日志{}", backup_hint)
+                } else {
+                    format!("❌ 换模型失败，详见执行日志{}", backup_hint)
+                };
             }
             self.codex_model_refresh_current();
             self.refresh_codex_model_templates();

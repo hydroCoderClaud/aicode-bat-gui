@@ -1,9 +1,17 @@
-// Codex（ChatGPT 桌面版）换模型：关闭进程 → 用模板覆盖 ~/.codex/config.toml → 重新拉起
+// Codex（ChatGPT 桌面版）换模型：备份 → 关闭进程 → 合并写入 ~/.codex/config.toml → 重新拉起
 //
-// 模板默认放在程序目录（exe 同级）：
-//   config.gpt.toml      —— [model_providers.acc]，model = gpt-6.1-sol
-//   config.deepseek.toml —— [model_providers.deepseek]，model = deepseek-flash
-// 找不到时回退到 %USERPROFILE%\.codex\ 下的同名文件。
+// 设计原则（重要）：
+//  1. config.toml 是「用户文件」，绝不整文件覆盖。只合并写入模型相关的三处：
+//       model / model_provider / [model_providers.deepseek]
+//     其余 [projects.*]、[mcp_servers.*]、[plugins.*]、[desktop.*]、notify 等原样保留。
+//  2. 每次切换前，把 config.toml、models.json、auth.json 一起备份到
+//     <备份目录>/codex_model/<时间戳>/，并写入 meta.json 与 sha256。
+//     备份失败立即中止，绝不出现「切换成功但没有退路」。
+//  3. 写入走临时文件 + 原子改名；回读校验失败会从本次备份自动回滚。
+//
+// 模板（仅提供 DeepSeek 的 provider 片段）默认放在程序目录（exe 同级），
+// 找不到时回退到 %USERPROFILE%\.codex\ 下的同名文件：
+//   config.deepseek.toml —— [model_providers.deepseek] 片段 + model = deepseek-flash
 use crate::codex::{self, Logger};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -30,6 +38,11 @@ impl ModelKind {
             ModelKind::Deepseek => "config.deepseek.toml",
         }
     }
+
+    /// DeepSeek 需要模板提供 provider 片段；GPT 沿用切换前的 acc 配置，不需要模板。
+    pub fn needs_template(self) -> bool {
+        self == ModelKind::Deepseek
+    }
 }
 
 /// 后台线程 → UI 的事件
@@ -39,12 +52,16 @@ pub enum Event {
 }
 
 pub struct Outcome {
-    /// config.toml 是否已成功写成模板内容（或本来就是模板内容）
+    /// config.toml 是否已成功合并写入并校验通过
     pub success: bool,
     /// ChatGPT 是否确认重新启动
     pub launch_ok: bool,
-    /// 本次使用的模型名（取自模板）
+    /// 本次使用的模型名
     pub model: String,
+    /// 本次是否为「还原备份」操作
+    pub restored: bool,
+    /// 本次切换前配置文件的备份目录（失败时用于回滚提示）
+    pub backup_dir: Option<PathBuf>,
     pub log: Vec<String>,
 }
 
@@ -59,7 +76,47 @@ pub struct TemplateInfo {
     pub warning: String,
 }
 
+/// 一份切换前备份的元信息
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub dir: PathBuf,
+    pub stamp: String,
+    /// 切换前后的模型名（便于用户辨认该还原到哪一版）
+    pub from_model: String,
+    pub to_model: String,
+    /// 备份里实际保存了哪些文件
+    pub files: Vec<String>,
+}
+
+// ── 常量 ────────────────────────────────────────────────────────────────────
+
+const PROVIDER_KEY: &str = "deepseek";
+const DEEPSEEK_MODEL: &str = "deepseek-flash";
+/// 切换前 model 为空/读不到时，用来回退的 GPT 默认模型
+const GPT_FALLBACK_MODEL: &str = "gpt-6.1-sol";
+const GPT_FALLBACK_PROVIDER: &str = "acc";
+/// GPT 的默认推理档（切回 GPT 且原值不可用时使用）
+const GPT_FALLBACK_EFFORT: &str = "high";
+/// 备份保留份数
+const MAX_SNAPSHOTS: usize = 20;
+/// [desktop] 下的推理档位白名单键（TOML 裸键允许连字符）
+const DESKTOP_EFFORTS_KEY: &str = "enabled-reasoning-efforts";
+
 // ── 路径 ────────────────────────────────────────────────────────────────────
+
+/// 展开开头的 `~`（Rust 的 PathBuf 不会自动展开，Codex 也不保证展开）
+fn expand_tilde(raw: &str) -> PathBuf {
+    let raw = raw.trim();
+    if raw == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
 
 pub fn default_config_path() -> PathBuf {
     dirs::home_dir()
@@ -73,8 +130,16 @@ pub fn resolve_config_path(configured: &str) -> PathBuf {
     if configured.is_empty() {
         default_config_path()
     } else {
-        PathBuf::from(configured)
+        expand_tilde(configured)
     }
+}
+
+/// config.toml 同目录下的 models.json / auth.json
+pub fn sibling_path(config_path: &Path, name: &str) -> PathBuf {
+    config_path
+        .parent()
+        .map(|p| p.join(name))
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 fn exe_dir() -> PathBuf {
@@ -107,13 +172,656 @@ pub fn resolve_template(kind: ModelKind) -> Result<PathBuf, String> {
         .collect::<Vec<_>>()
         .join("、");
     Err(format!(
-        "未找到 {} 模板，已查找：{}",
+        "未找到 {}，已查找：{}",
         kind.template_file(),
         tried
     ))
 }
 
-// ── TOML 片段读取（只处理我们关心的单行键值，不引入 toml 依赖）──────────────
+// ── 备份目录 ────────────────────────────────────────────────────────────────
+
+/// 快照根目录：<备份目录>/codex_model/
+pub fn snapshot_root(backup_dir: &Path) -> PathBuf {
+    backup_dir.join("codex_model")
+}
+
+/// 每次切换前存放三份文件 + meta.json 的新目录
+fn new_snapshot_dir(root: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(root)
+        .map_err(|e| format!("创建备份目录 {} 失败：{}", root.display(), e))?;
+    let stamp = crate::local_timestamp();
+    let mut dir = root.join(&stamp);
+    let mut seq = 2;
+    while dir.exists() {
+        dir = root.join(format!("{}_{}", stamp, seq));
+        seq += 1;
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("创建备份目录 {} 失败：{}", dir.display(), e))?;
+    Ok(dir)
+}
+
+fn file_sha256(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(sha256_hex(&bytes))
+}
+
+/// 用 sha256 记录备份完整性；回滚前用同一算法校验
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+struct SnapshotMeta {
+    created: String,
+    from_model: String,
+    from_provider: String,
+    /// 切换前 model_catalog_json 的值（空 = 原本没有这个键）
+    from_catalog: String,
+    /// 切换前 [desktop].enabled-reasoning-efforts 的值（空 = 原本没有）
+    from_desktop_efforts: String,
+    /// 切换前 model_reasoning_effort 的值
+    from_effort: String,
+    /// 切换后 model_reasoning_effort 的值
+    to_effort: String,
+    to_model: String,
+    to_provider: String,
+    files: Vec<String>,
+    app_version: String,
+}
+
+fn write_meta(dir: &Path, meta: &SnapshotMeta) -> Result<(), String> {
+    let json = serde_json::json!({
+        "created": meta.created,
+        "from_model": meta.from_model,
+        "from_provider": meta.from_provider,
+        "from_catalog": meta.from_catalog,
+        "from_desktop_efforts": meta.from_desktop_efforts,
+        "from_effort": meta.from_effort,
+        "to_effort": meta.to_effort,
+        "to_model": meta.to_model,
+        "to_provider": meta.to_provider,
+        "files": meta.files,
+        "app_version": meta.app_version,
+    });
+    let text = serde_json::to_string_pretty(&json)
+        .map_err(|e| format!("序列化 meta.json 失败：{}", e))?;
+    std::fs::write(dir.join("meta.json"), text)
+        .map_err(|e| format!("写入 meta.json 失败：{}", e))
+}
+
+fn read_meta(dir: &Path) -> Option<SnapshotMeta> {
+    let text = std::fs::read_to_string(dir.join("meta.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let files = v
+        .get("files")
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Some(SnapshotMeta {
+        created: get("created"),
+        from_model: get("from_model"),
+        from_provider: get("from_provider"),
+        from_catalog: get("from_catalog"),
+        from_desktop_efforts: get("from_desktop_efforts"),
+        from_effort: get("from_effort"),
+        to_effort: get("to_effort"),
+        to_model: get("to_model"),
+        to_provider: get("to_provider"),
+        files,
+        app_version: get("app_version"),
+    })
+}
+
+/// 切换前备份：config.toml、models.json、auth.json 全部复制一份。
+/// 只要有一个需要备份的文件复制失败就返回错误，调用方必须中止切换。
+fn backup_before_switch(
+    config_path: &Path,
+    root: &Path,
+    meta: &SnapshotMeta,
+    logger: &mut Logger,
+) -> Result<PathBuf, String> {
+    let dir = new_snapshot_dir(root)?;
+
+    let candidates = [
+        ("config.toml", config_path.to_path_buf()),
+        ("models.json", sibling_path(config_path, "models.json")),
+        ("auth.json", sibling_path(config_path, "auth.json")),
+        (
+            ".codex-global-state.json",
+            sibling_path(config_path, ".codex-global-state.json"),
+        ),
+    ];
+
+    let mut saved: Vec<String> = Vec::new();
+    for (label, src) in candidates.iter() {
+        if !src.is_file() {
+            logger.step(format!("{} 不存在，跳过备份", src.display()));
+            continue;
+        }
+        let dest = dir.join(label);
+        std::fs::copy(src, &dest)
+            .map_err(|e| format!("备份 {} 失败：{}（本次切换已中止）", src.display(), e))?;
+
+        // 复制后立即回读校验，避免拿到半个文件
+        let ok = file_sha256(src).is_some() && file_sha256(src) == file_sha256(&dest);
+        if !ok {
+            return Err(format!(
+                "备份 {} 后校验失败（本次切换已中止）",
+                src.display()
+            ));
+        }
+        let hash = file_sha256(&dest).unwrap_or_default();
+        std::fs::write(dir.join(format!("{}.sha256", label)), &hash)
+            .map_err(|e| format!("写入 {}.sha256 失败：{}", label, e))?;
+        saved.push(label.to_string());
+        logger.step(format!("已备份 {} → {}", src.display(), dest.display()));
+    }
+
+    if !saved.iter().any(|f| f == "config.toml") {
+        return Err(format!(
+            "{} 不存在，没有可备份的配置，本次切换已中止",
+            config_path.display()
+        ));
+    }
+
+    let final_meta = SnapshotMeta {
+        created: meta.created.clone(),
+        from_model: meta.from_model.clone(),
+        from_provider: meta.from_provider.clone(),
+        from_catalog: meta.from_catalog.clone(),
+        from_desktop_efforts: meta.from_desktop_efforts.clone(),
+        from_effort: meta.from_effort.clone(),
+        to_effort: meta.to_effort.clone(),
+        to_model: meta.to_model.clone(),
+        to_provider: meta.to_provider.clone(),
+        files: saved,
+        app_version: meta.app_version.clone(),
+    };
+    write_meta(&dir, &final_meta)?;
+    logger.step(format!("备份完成（{}），可随时还原", dir.display()));
+    Ok(dir)
+}
+
+/// 用备份里的 config.toml 覆盖目标文件：写入前先把当前文件另存，避免丢当前状态。
+fn restore_from_snapshot(
+    snapshot_dir: &Path,
+    config_path: &Path,
+    root: &Path,
+    logger: &mut Logger,
+) -> Result<(), String> {
+    let src = snapshot_dir.join("config.toml");
+    if !src.is_file() {
+        return Err(format!("备份 {} 里没有 config.toml", snapshot_dir.display()));
+    }
+    let bytes = std::fs::read(&src).map_err(|e| format!("读取备份失败：{}", e))?;
+
+    // 有 sha256 就校验，没有则退回「能被 TOML 解析 + 有 model」
+    if let Ok(expected) = std::fs::read_to_string(snapshot_dir.join("config.toml.sha256")) {
+        if sha256_hex(&bytes) != expected.trim() {
+            return Err("备份文件的 sha256 与记录不一致，已中止（备份可能已损坏）".into());
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let doc = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("备份里的 config.toml 无法解析：{}", e))?;
+    let model = doc.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    if model.trim().is_empty() {
+        return Err("备份里的 config.toml 没有 model 字段，已中止".into());
+    }
+
+    if config_path.exists() {
+        let dir = new_snapshot_dir(root)?;
+        std::fs::copy(config_path, dir.join("config.toml"))
+            .map_err(|e| format!("还原前备份当前配置失败：{}", e))?;
+        logger.step(format!("已把当前配置另存到 {}", dir.display()));
+    }
+
+    write_config_atomic(config_path, &bytes)?;
+
+    let after = std::fs::read(config_path).map_err(|e| format!("回读失败：{}", e))?;
+    if after != bytes {
+        return Err("还原后回读校验失败：文件与备份不一致".into());
+    }
+    logger.step("✅ 已还原本地备份");
+    Ok(())
+}
+
+/// 列出所有可用快照，新的在前
+pub fn list_snapshots(root: &Path) -> Vec<Snapshot> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut items: Vec<Snapshot> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p.join("config.toml").is_file())
+        .filter_map(|dir| {
+            let stamp = dir.file_name()?.to_string_lossy().into_owned();
+            let meta = read_meta(&dir);
+            Some(Snapshot {
+                stamp,
+                from_model: meta
+                    .as_ref()
+                    .map(|m| m.from_model.clone())
+                    .unwrap_or_default(),
+                to_model: meta.map(|m| m.to_model).unwrap_or_default(),
+                files: std::fs::read_dir(&dir)
+                    .map(|rd| {
+                        rd.filter_map(|e| e.ok())
+                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                dir,
+            })
+        })
+        .collect();
+    items.sort_by(|a, b| b.stamp.cmp(&a.stamp));
+    items
+}
+
+/// 只保留最近 MAX_SNAPSHOTS 份
+fn prune_snapshots(root: &Path, logger: &mut Logger) {
+    let items = list_snapshots(root);
+    if items.len() <= MAX_SNAPSHOTS {
+        return;
+    }
+    for stale in &items[MAX_SNAPSHOTS..] {
+        match std::fs::remove_dir_all(&stale.dir) {
+            Ok(()) => logger.step(format!("已清理旧备份 {}", stale.dir.display())),
+            Err(e) => logger.step(format!("清理旧备份 {} 失败：{}", stale.dir.display(), e)),
+        }
+    }
+}
+
+// ── 合并写入 ────────────────────────────────────────────────────────────────
+
+/// 「切到 DeepSeek 之前」记录的 GPT 配置，切回时用它恢复原样
+#[derive(Debug, Clone, Default)]
+struct Remembered {
+    model: String,
+    provider: String,
+    catalog: Option<String>,
+    desktop_efforts: Option<String>,
+    /// 切换前 model_reasoning_effort 的值（切回 GPT 时恢复）
+    effort: Option<String>,
+    /// 目标 provider 上次使用的档位（切到 DeepSeek 时恢复）
+    target_effort: Option<String>,
+}
+
+/// 合并后的结果
+#[derive(Debug)]
+struct Merged {
+    text: String,
+    model: String,
+    provider: String,
+    /// 本次新增了 [model_providers.deepseek]
+    added_provider: bool,
+    /// 切换前的 model / model_provider（GPT 回切就是用它）
+    prev_model: String,
+    prev_provider: String,
+    /// 切换前 model_catalog_json 的值（None = 原本没有这个键）
+    prev_catalog: Option<String>,
+    /// 切换前 [desktop].enabled-reasoning-efforts 的 JSON 文本（None = 原本没有）
+    prev_desktop_efforts: Option<String>,
+    /// 切换前 model_reasoning_effort 的值
+    prev_effort: Option<String>,
+}
+
+fn set_str(doc: &mut toml_edit::DocumentMut, key: &str, value: &str) {
+    // 已有该键：只替换值，保留原有位置和行尾注释
+    if let Some(item) = doc.get_mut(key) {
+        *item = toml_edit::value(value);
+        return;
+    }
+    // 原本没有这个键：插到文档最前面（在第一个表头之前），符合官方模板习惯
+    let prefix = format!("{} = \"{}\"\n", key, value);
+    let existing = doc.to_string();
+    match format!("{}{}", prefix, existing).parse::<toml_edit::DocumentMut>() {
+        Ok(d) => *doc = d,
+        Err(_) => {
+            // 兜底：作为顶层键插入
+            doc.insert(key, toml_edit::value(value));
+        }
+    }
+}
+
+/// 取出模板里的 DeepSeek 配置：优先 [model_providers.deepseek]，没有就用整份文件。
+fn extract_provider_section(template_text: &str) -> Result<toml_edit::DocumentMut, String> {
+    let doc = template_text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("DeepSeek 模板不是合法的 TOML：{}", e))?;
+
+    let has_section = doc
+        .get("model_providers")
+        .and_then(|t| t.get(PROVIDER_KEY))
+        .is_some();
+    if has_section {
+        return Ok(doc);
+    }
+
+    // 模板可能只写 provider 内部键（没有表头），包一层再解析
+    let wrapped = format!("[model_providers.{}]\n{}", PROVIDER_KEY, template_text);
+    wrapped
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("DeepSeek 模板不是合法的 TOML：{}", e))
+}
+
+/// 取模板 [desktop] 里的推理档位白名单
+fn template_desktop_efforts(
+    template: &toml_edit::DocumentMut,
+) -> Option<Vec<String>> {
+    let arr = template
+        .get("desktop")
+        .and_then(|t| t.get(DESKTOP_EFFORTS_KEY))
+        .and_then(|v| v.as_array())?;
+    let items: Vec<String> = arr
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    if items.is_empty() {
+        None
+    } else {
+        Some(items)
+    }
+}
+
+/// 写入 [desktop] 下的某个键（表不存在则创建）
+fn set_desktop_key(
+    doc: &mut toml_edit::DocumentMut,
+    key: &str,
+    value: toml_edit::Item,
+) -> Result<(), String> {
+    if doc.get("desktop").is_none() {
+        doc.insert("desktop", toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    let table = doc
+        .get_mut("desktop")
+        .and_then(|v| v.as_table_mut())
+        .ok_or_else(|| "config.toml 里的 [desktop] 不是一个表".to_string())?;
+    table.insert(key, value);
+    Ok(())
+}
+
+/// 把模板里的 provider 段写进目标文档（已有则整体替换，保证 base_url 等一致）
+fn apply_provider_section(
+    doc: &mut toml_edit::DocumentMut,
+    template: &toml_edit::DocumentMut,
+) -> Result<bool, String> {
+    let provider_item = template
+        .get("model_providers")
+        .and_then(|t| t.get(PROVIDER_KEY))
+        .cloned();
+    let Some(provider_item) = provider_item else {
+        return Err(
+            "DeepSeek 模板里没有 [model_providers.deepseek] 配置段，请检查模板文件".to_string(),
+        );
+    };
+
+    if let Some(table) = provider_item.as_table() {
+        let base_url = table.get("base_url").and_then(|v| v.as_str()).unwrap_or("");
+        if base_url.trim().is_empty() {
+            return Err("DeepSeek 模板的 [model_providers.deepseek] 缺少 base_url".to_string());
+        }
+    }
+
+    if doc.get("model_providers").is_none() {
+        doc.insert("model_providers", toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    let Some(mp) = doc.get_mut("model_providers").and_then(|v| v.as_table_mut()) else {
+        return Err("config.toml 里的 model_providers 不是一个表".to_string());
+    };
+    let existed = mp.contains_key(PROVIDER_KEY);
+    mp.insert(PROVIDER_KEY, provider_item);
+    Ok(!existed)
+}
+
+/// 纯合并：只改 model / model_provider / model_catalog_json / [model_providers.deepseek]，
+/// 其余配置原样保留。
+///
+/// `remembered` 是「切到 DeepSeek 之前」记录的 (model, provider, catalog)，切回 GPT 时优先使用。
+/// 它不能从当前文件取——当前文件的 model 已经是 deepseek-flash 了。
+fn merge_model(
+    current_text: &str,
+    template_text: Option<&str>,
+    kind: ModelKind,
+    remembered: Option<&Remembered>,
+    catalog_path: Option<&Path>,
+) -> Result<Merged, String> {
+    let mut doc = current_text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("当前 config.toml 无法解析：{}", e))?;
+
+    let prev_model = doc
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let prev_provider = doc
+        .get("model_provider")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let prev_catalog = doc
+        .get("model_catalog_json")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let prev_effort = doc
+        .get("model_reasoning_effort")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let prev_desktop_efforts = doc
+        .get("desktop")
+        .and_then(|t| t.get(DESKTOP_EFFORTS_KEY))
+        .map(|v| v.to_string().trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (model, provider, added_provider) = match kind {
+        ModelKind::Deepseek => {
+            let text = template_text
+                .ok_or_else(|| "缺少 DeepSeek 模板".to_string())?;
+            let template = extract_provider_section(text)?;
+            let added = apply_provider_section(&mut doc, &template)?;
+
+            // 关键 1：桌面版通过 model_catalog_json 认识自定义模型。
+            // 缺这个键，界面模型列表里就只有内置 GPT，永远切不过去。
+            let catalog = catalog_path.ok_or_else(|| {
+                "无法确定 models.json 路径，切到 DeepSeek 需要它来声明模型".to_string()
+            })?;
+            let catalog_str = catalog.to_string_lossy().to_string();
+            set_str(&mut doc, "model_catalog_json", &catalog_str);
+
+            // 关键 2：桌面版的推理档位下拉框由 [desktop].enabled-reasoning-efforts 决定。
+            // 缺这个键时只会显示当前一档（high），看起来像「只有 high」。
+            if let Some(mut efforts) = template_desktop_efforts(&template) {
+                // 关键：none（界面上叫 Off）必须留在允许池里，否则被过滤掉，
+                // 请求会回落到模型默认档（high），「关闭思考」就失效。
+                if !efforts.iter().any(|e| e == "none") {
+                    efforts.insert(0, "none".to_string());
+                }
+                let mut arr = toml_edit::Array::new();
+                for e in &efforts {
+                    arr.push(e.as_str());
+                }
+                set_desktop_key(&mut doc, DESKTOP_EFFORTS_KEY, toml_edit::value(arr))?;
+            }
+
+            // 恢复该 provider 上次使用的档位（例如 none），没有则保留当前值
+            if let Some(target) = remembered.and_then(|r| r.target_effort.clone()) {
+                if !target.trim().is_empty() {
+                    set_str(&mut doc, "model_reasoning_effort", &target);
+                }
+            }
+
+            (
+                DEEPSEEK_MODEL.to_string(),
+                PROVIDER_KEY.to_string(),
+                added,
+            )
+        }
+        ModelKind::Gpt => {
+            // 切回 GPT：优先用「切到 DeepSeek 之前」记录下的模型名，
+            // 而不是当前文件里的值（那是 deepseek-flash）。
+            let remembered_model = remembered
+                .map(|r| r.model.trim().to_string())
+                .filter(|m| !m.is_empty() && !is_provider_of(m))
+                .or_else(|| {
+                    let m = prev_model.trim();
+                    if m.is_empty() || is_provider_of(m) {
+                        None
+                    } else {
+                        Some(m.to_string())
+                    }
+                })
+                .unwrap_or_else(|| GPT_FALLBACK_MODEL.to_string());
+
+            let remembered_provider = remembered
+                .map(|r| r.provider.trim().to_string())
+                .filter(|p| !p.is_empty() && !is_provider_of(p))
+                .or_else(|| {
+                    let p = prev_provider.trim();
+                    if p.is_empty() || is_provider_of(p) {
+                        None
+                    } else {
+                        Some(p.to_string())
+                    }
+                })
+                .unwrap_or_else(|| GPT_FALLBACK_PROVIDER.to_string());
+
+            // 切回 GPT：恢复切换前的 model_catalog_json（原本没有就删掉），
+            // 否则 GPT 也会被指向 DeepSeek 的模型目录。
+            let restored_catalog = remembered
+                .and_then(|r| r.catalog.clone())
+                .filter(|c| !c.trim().is_empty())
+                .or_else(|| prev_catalog.clone().filter(|c| !c.contains("models.json")));
+            match restored_catalog {
+                Some(value) => set_str(&mut doc, "model_catalog_json", &value),
+                None => {
+                    doc.as_table_mut().remove("model_catalog_json");
+                }
+            }
+
+            // 同理恢复推理档位白名单
+            let restored_efforts = remembered
+                .and_then(|r| r.desktop_efforts.clone())
+                .filter(|s| !s.trim().is_empty());
+            match restored_efforts {
+                Some(json) => {
+                    if let Ok(arr) = json.parse::<toml_edit::Value>() {
+                        set_desktop_key(&mut doc, DESKTOP_EFFORTS_KEY, toml_edit::Item::Value(arr))?;
+                    }
+                }
+                None => {
+                    if let Some(table) = doc.get_mut("desktop").and_then(|v| v.as_table_mut()) {
+                        table.remove(DESKTOP_EFFORTS_KEY);
+                    }
+                }
+            }
+
+            // 切回 GPT：恢复切换前的 model_reasoning_effort。
+            // 若记录的缺失、或当前值是 DeepSeek 专用的 none，则回落到 GPT 默认 high，
+            // 避免把「关闭思考」这种 DeepSeek 语义带给 GPT。
+            let restored_effort = remembered
+                .and_then(|r| r.effort.clone())
+                .filter(|e| !e.trim().is_empty() && !is_disable_effort(e));
+            match restored_effort {
+                Some(e) => set_str(&mut doc, "model_reasoning_effort", &e),
+                None => match prev_effort.as_deref() {
+                    Some(e) if !is_disable_effort(e) => {}
+                    _ => set_str(&mut doc, "model_reasoning_effort", GPT_FALLBACK_EFFORT),
+                },
+            }
+
+            (remembered_model, remembered_provider, false)
+        }
+    };
+
+    set_str(&mut doc, "model", &model);
+    set_str(&mut doc, "model_provider", &provider);
+
+    let text = doc.to_string();
+
+    // 合并结果必须能重新解析，且模型相关键正确
+    let check = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("合并结果无法解析：{}", e))?;
+    if check.get("model").and_then(|v| v.as_str()) != Some(model.as_str()) {
+        return Err("合并后 model 未生效".to_string());
+    }
+    if check.get("model_provider").and_then(|v| v.as_str()) != Some(provider.as_str()) {
+        return Err("合并后 model_provider 未生效".to_string());
+    }
+    let providers = check.get("model_providers").and_then(|t| t.as_table());
+    let has_provider = providers.map(|t| t.contains_key(&provider)).unwrap_or(false);
+    if !has_provider {
+        return Err(format!(
+            "合并后 [model_providers.{}] 不存在（当前文件里没有该 provider）",
+            provider
+        ));
+    }
+
+    // DeepSeek 必须真的写入了 model_catalog_json，且文件存在
+    if kind == ModelKind::Deepseek {
+        let written = check
+            .get("model_catalog_json")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if written.trim().is_empty() {
+            return Err("合并后 model_catalog_json 未写入（桌面版将看不到 DeepSeek 模型）".to_string());
+        }
+        let p = PathBuf::from(written);
+        if !p.is_file() {
+            return Err(format!(
+                "model_catalog_json 指向的文件不存在：{}（需要先准备好 models.json）",
+                p.display()
+            ));
+        }
+    }
+
+    Ok(Merged {
+        text,
+        model,
+        provider,
+        added_provider,
+        prev_model,
+        prev_provider,
+        prev_catalog,
+        prev_desktop_efforts,
+        prev_effort,
+    })
+}
+
+/// 从合并后的 config 文本里读 model_reasoning_effort
+fn merged_doc_effort(text: &str) -> String {
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return String::new();
+    };
+    doc.get("model_reasoning_effort")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn is_provider_of(provider: &str) -> bool {
+    provider.eq_ignore_ascii_case(PROVIDER_KEY)
+}
+
+/// 是否为「关闭思考」这类 DeepSeek 专用档位（GPT 不接受）
+fn is_disable_effort(effort: &str) -> bool {
+    matches!(effort.trim(), "none" | "off" | "false" | "disabled")
+}
+
+// ── TOML 片段读取（只处理单行键值，用于展示）────────────────────────────────
 
 fn strip_quotes(value: &str) -> &str {
     let value = value.trim();
@@ -128,10 +836,13 @@ fn strip_quotes(value: &str) -> &str {
     value
 }
 
-/// 取某个顶层/段内键的值（同一文件内第一次出现为准）
-fn find_value<'a>(text: &'a str, wanted: &str) -> Option<&'a str> {
+/// 取顶层（第一个表之前）的某个键值，不会被 [model_providers.x] 里的同名键干扰
+fn find_top_level_value<'a>(text: &'a str, wanted: &str) -> Option<&'a str> {
     for raw in text.lines() {
         let line = raw.trim();
+        if line.starts_with('[') {
+            break;
+        }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -145,9 +856,9 @@ fn find_value<'a>(text: &'a str, wanted: &str) -> Option<&'a str> {
     None
 }
 
-/// 从 config.toml 文本里取 `model = "..."`，不会误取 model_provider
+/// 从 config.toml 文本里取顶层的 `model = "..."`，不会误取 provider 内的键
 pub fn parse_model(text: &str) -> Option<String> {
-    let value = find_value(text, "model")?;
+    let value = find_top_level_value(text, "model")?;
     let value = value.trim();
     if value.is_empty() {
         None
@@ -156,46 +867,78 @@ pub fn parse_model(text: &str) -> Option<String> {
     }
 }
 
-fn is_placeholder(value: &str) -> bool {
-    let value = value.trim();
-    value.starts_with('<') && value.ends_with('>') || value.contains("你的")
+pub fn current_model(configured: &str) -> Result<String, String> {
+    let path = resolve_config_path(configured);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("读取 {} 失败：{}", path.display(), e))?;
+    parse_model(&text).ok_or_else(|| format!("{} 中没有找到 model 字段", path.display()))
 }
 
-/// 校验模板，返回模板声明的模型名
-fn validate_template(kind: ModelKind, text: &str) -> Result<String, String> {
-    let model = parse_model(text)
-        .ok_or_else(|| format!("{} 中没有找到 model 字段", kind.template_file()))?;
+/// 读取 config.toml 里的推理档位，缺省 high
+fn current_effort(config_path: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(config_path) else {
+        return "high".to_string();
+    };
+    find_top_level_value(&text, "model_reasoning_effort")
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "high".to_string())
+}
 
-    if kind == ModelKind::Deepseek {
-        let token = find_value(text, "experimental_bearer_token");
-        let env_key = find_value(text, "env_key");
-        match token {
-            Some(value) if value.trim().is_empty() => {
-                return Err("DeepSeek 模板的 experimental_bearer_token 为空，请先填入 API Key".into());
-            }
-            Some(value) if is_placeholder(value) => {
-                return Err(
-                    "DeepSeek 模板的 experimental_bearer_token 仍是占位符，请先填入真实 API Key"
-                        .into(),
-                );
-            }
-            Some(_) => {}
-            None => {
-                let has_env_key = env_key.map(|v| !v.trim().is_empty()).unwrap_or(false);
-                if !has_env_key {
-                    return Err(
-                        "DeepSeek 模板中没有可用的 API Key（experimental_bearer_token / env_key）"
-                            .into(),
-                    );
-                }
-            }
-        }
+/// 校验 DeepSeek 模板：必须能解析、有 base_url，不能是占位符。
+///
+/// 注意：GPT 不再读取模板（切回时用切换前记录的模型名），所以这里只处理 DeepSeek；
+/// 误传 GPT 时返回 Ok，避免把「缺 deepseek 段」这种无关警告显示在 GPT 卡片上。
+fn validate_template(kind: ModelKind, text: &str) -> Result<String, String> {
+    if !kind.needs_template() {
+        return Ok(GPT_FALLBACK_MODEL.to_string());
     }
 
+    let doc = extract_provider_section(text)?;
+    let provider = doc
+        .get("model_providers")
+        .and_then(|t| t.get(PROVIDER_KEY))
+        .ok_or_else(|| "模板里没有 [model_providers.deepseek]".to_string())?;
+    let base_url = provider
+        .get("base_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if base_url.is_empty() {
+        return Err("模板的 [model_providers.deepseek] 缺少 base_url".into());
+    }
+    if base_url.contains('<') || base_url.contains("你的") {
+        return Err("模板的 base_url 仍是占位符，请先改成真实地址".into());
+    }
+    if let Some(wire) = provider.get("wire_api").and_then(|v| v.as_str()) {
+        if wire != "responses" {
+            return Err(format!(
+                "模板的 wire_api 是 {:?}，Codex 需要 responses",
+                wire
+            ));
+        }
+    }
+    let model = doc
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| DEEPSEEK_MODEL.to_string());
     Ok(model)
 }
 
 pub fn inspect_template(kind: ModelKind) -> TemplateInfo {
+    // GPT 不需要模板：切回时用的是「切换到 DeepSeek 之前」记录的模型名。
+    // 因此不去读 config.gpt.toml，也不做 DeepSeek 那套校验，避免误导性警告。
+    if !kind.needs_template() {
+        return TemplateInfo {
+            kind,
+            path: PathBuf::new(),
+            model: String::new(),
+            warning: String::new(),
+        };
+    }
+
     match resolve_template(kind) {
         Err(e) => TemplateInfo {
             kind,
@@ -213,53 +956,33 @@ pub fn inspect_template(kind: ModelKind) -> TemplateInfo {
             Ok(text) => TemplateInfo {
                 kind,
                 path,
-                model: parse_model(&text).unwrap_or_default(),
+                model: parse_model(&text).unwrap_or_else(|| DEEPSEEK_MODEL.to_string()),
                 warning: validate_template(kind, &text).err().unwrap_or_default(),
             },
         },
     }
 }
 
-pub fn current_model(configured: &str) -> Result<String, String> {
-    let path = resolve_config_path(configured);
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("读取 {} 失败：{}", path.display(), e))?;
-    parse_model(&text).ok_or_else(|| format!("{} 中没有找到 model 字段", path.display()))
-}
+// ── 原子写入 ────────────────────────────────────────────────────────────────
 
-// ── 备份 / 写入 ─────────────────────────────────────────────────────────────
-
-fn backup_config(path: &Path, backup_dir: &Path) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(backup_dir)
-        .map_err(|e| format!("创建备份目录 {} 失败：{}", backup_dir.display(), e))?;
-
-    let stamp = crate::local_timestamp();
-    let mut dest = backup_dir.join(format!("config_{}.toml", stamp));
-    let mut seq = 2;
-    while dest.exists() {
-        dest = backup_dir.join(format!("config_{}_{}.toml", stamp, seq));
-        seq += 1;
-    }
-
-    std::fs::copy(path, &dest)
-        .map_err(|e| format!("备份 {} 失败：{}", path.display(), e))?;
-    Ok(dest)
-}
-
-/// 先写临时文件再改名，尽量避免写一半导致 config.toml 损坏
-fn write_config(path: &Path, content: &[u8]) -> Result<(), String> {
+/// 先写临时文件再原子改名；绝不退回「直接整体重写目标文件」
+fn write_config_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("创建目录 {} 失败：{}", parent.display(), e))?;
     }
 
-    let tmp = path.with_extension("toml.tmp-aicode");
-    std::fs::write(&tmp, content)
-        .map_err(|e| format!("写入 {} 失败：{}", tmp.display(), e))?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.toml".into());
+    let tmp = path.with_file_name(format!("{}.aicode-tmp", file_name));
 
-    // ChatGPT 刚退出时个别系统还会短暂占用文件，重试几次再退回直接写入
+    std::fs::write(&tmp, content)
+        .map_err(|e| format!("写入临时文件 {} 失败：{}", tmp.display(), e))?;
+
     let mut last_err = String::new();
-    for _ in 0..10 {
+    for _ in 0..15 {
         match std::fs::rename(&tmp, path) {
             Ok(()) => return Ok(()),
             Err(e) => {
@@ -269,16 +992,109 @@ fn write_config(path: &Path, content: &[u8]) -> Result<(), String> {
         }
     }
 
-    std::fs::write(path, content).map_err(|e| {
-        format!(
-            "写入 {} 失败：{}（重命名失败：{}）",
-            path.display(),
-            e,
-            last_err
-        )
-    })?;
     let _ = std::fs::remove_file(&tmp);
-    Ok(())
+    Err(format!(
+        "替换 {} 失败：{}（临时文件已清理，原文件未改动）",
+        path.display(),
+        last_err
+    ))
+}
+
+/// 桌面版把「当前模型选择」存在这个状态文件的 atom 里。
+/// config.toml 的 model 只决定默认值，界面标签看的是这里，所以切换时要一起同步。
+const OWNER_ATOMS_KEY: &str = "electron-owner-atoms:signed-out";
+const RECENT_MODELS_ATOM: &str = "composer-recent-model-configurations-v1";
+
+/// 把桌面版的模型选择同步成 `model`/`effort`。
+/// 失败只记日志、不影响切换本身（配置已经改好，用户仍可在界面里手动选）。
+fn sync_composer_selection(
+    config_path: &Path,
+    model: &str,
+    effort: &str,
+    logger: &mut Logger,
+) {
+    let state = sibling_path(config_path, ".codex-global-state.json");
+    if !state.is_file() {
+        logger.step("未找到桌面版状态文件，跳过模型选择同步");
+        return;
+    }
+
+    let text = match std::fs::read_to_string(&state) {
+        Ok(t) => t,
+        Err(e) => {
+            logger.step(format!("⚠ 读取桌面版状态失败，跳过同步：{}", e));
+            return;
+        }
+    };
+    let mut root: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            logger.step(format!("⚠ 桌面版状态不是合法 JSON，跳过同步：{}", e));
+            return;
+        }
+    };
+
+    let Some(atoms) = root.get_mut(OWNER_ATOMS_KEY).and_then(|v| v.as_object_mut()) else {
+        logger.step("桌面版状态里没有预期的 atom 段，跳过模型选择同步");
+        return;
+    };
+
+    let entry = serde_json::json!({
+        "model": model,
+        "reasoningEffort": effort,
+        "serviceTier": serde_json::Value::Null,
+    });
+
+    match atoms.get_mut(RECENT_MODELS_ATOM) {
+        Some(serde_json::Value::Array(items)) => {
+            items.retain(|x| {
+                x.get("model").and_then(|m| m.as_str()) != Some(model)
+            });
+            items.insert(0, entry);
+            if items.len() > 20 {
+                items.truncate(20);
+            }
+        }
+        Some(_) => {
+            atoms.insert(RECENT_MODELS_ATOM.to_string(), serde_json::json!([entry]));
+        }
+        None => {
+            atoms.insert(RECENT_MODELS_ATOM.to_string(), serde_json::json!([entry]));
+        }
+    }
+
+    let rendered = match serde_json::to_string(&root) {
+        Ok(s) => s,
+        Err(e) => {
+            logger.step(format!("⚠ 序列化桌面版状态失败：{}", e));
+            return;
+        }
+    };
+    if let Err(e) = write_bytes_atomic(&state, rendered.as_bytes()) {
+        logger.step(format!("⚠ 写入桌面版状态失败：{}", e));
+        return;
+    }
+    logger.step(format!(
+        "已同步桌面版模型选择：{}（{}）",
+        model, effort
+    ));
+}
+
+/// 通用的「临时文件 + 原子改名」写入
+fn write_bytes_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "out.tmp".into());
+    let tmp = path.with_file_name(format!("{}.aicode-tmp", file_name));
+    std::fs::write(&tmp, content).map_err(|e| format!("写临时文件失败：{}", e))?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("替换 {} 失败：{}", path.display(), e))
+        }
+    }
 }
 
 fn relaunch(app: &str, image: &str, logger: &mut Logger) -> bool {
@@ -305,53 +1121,137 @@ pub fn run_switch(
     let mut logger = Logger::new(progress);
 
     macro_rules! done {
-        ($success:expr, $launch:expr, $model:expr) => {
+        ($success:expr, $launch:expr, $model:expr, $snap:expr) => {
             return Outcome {
                 success: $success,
                 launch_ok: $launch,
                 model: $model,
+                restored: false,
+                backup_dir: $snap,
                 log: std::mem::take(&mut logger.lines),
             }
         };
     }
 
-    logger.step(format!(
-        "准备切换到 {} 模型（{}）",
-        kind.label(),
-        kind.template_file()
-    ));
-
-    let template = match resolve_template(kind) {
-        Ok(path) => path,
-        Err(e) => {
-            logger.step(format!("❌ {}", e));
-            done!(false, false, String::new());
-        }
-    };
-
-    let content = match std::fs::read(&template) {
-        Ok(content) => content,
-        Err(e) => {
-            logger.step(format!("❌ 读取模板 {} 失败：{}", template.display(), e));
-            done!(false, false, String::new());
-        }
-    };
-
-    let template_text = String::from_utf8_lossy(&content);
-    let model = match validate_template(kind, &template_text) {
-        Ok(model) => model,
-        Err(e) => {
-            logger.step(format!("❌ {}", e));
-            done!(false, false, String::new());
-        }
-    };
-
-    logger.step(format!("模型：{}", model));
-    logger.step(format!("模板：{}", template.display()));
+    logger.step(format!("准备切换到 {} 模型", kind.label()));
 
     let target = resolve_config_path(config_path);
     logger.step(format!("目标文件：{}", target.display()));
 
+    // 0) 读取当前配置；不存在则视为空配置（仅 DeepSeek 能凭空建立）
+    let current = match std::fs::read(&target) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map_err(|_| format!("{} 不是 UTF-8 文本", target.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("读取 {} 失败：{}", target.display(), e)),
+    };
+    let current = match current {
+        Ok(text) => text,
+        Err(e) => {
+            logger.step(format!("❌ {}", e));
+            done!(false, false, String::new(), None);
+        }
+    };
+
+    // 1) 读模板（只有 DeepSeek 需要）
+    let template_text = if kind.needs_template() {
+        match resolve_template(kind) {
+            Ok(path) => match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    if let Err(e) = validate_template(kind, &text) {
+                        logger.step(format!("❌ {}", e));
+                        done!(false, false, String::new(), None);
+                    }
+                    logger.step(format!("模板：{}", path.display()));
+                    Some(text)
+                }
+                Err(e) => {
+                    logger.step(format!("❌ 读取模板 {} 失败：{}", path.display(), e));
+                    done!(false, false, String::new(), None);
+                }
+            },
+            Err(e) => {
+                logger.step(format!("❌ {}", e));
+                done!(false, false, String::new(), None);
+            }
+        }
+    } else {
+        None
+    };
+
+    // 2) 先做纯合并（不碰磁盘），合并失败则什么都不会发生
+    //    切回 GPT 时，模型名取「切到 DeepSeek 之前」记录的值（来自最近快照的 meta.json）
+    let root = snapshot_root(backup_dir);
+    let remembered = if kind == ModelKind::Gpt {
+        let found = remembered_gpt_config(&root);
+        if let Some(r) = &found {
+            logger.step(format!(
+                "恢复到切换前的配置：{}（provider {}）",
+                r.model, r.provider
+            ));
+        }
+        found
+    } else {
+        // 切到 DeepSeek：恢复它上次使用的档位（可能是 none）
+        let eff = remembered_effort_for(&root, PROVIDER_KEY);
+        if let Some(e) = &eff {
+            logger.step(format!("恢复 DeepSeek 上次的推理档位：{}", e));
+        }
+        eff.map(|e| Remembered {
+            target_effort: Some(e),
+            ..Default::default()
+        })
+    };
+    let remembered_ref = remembered.as_ref();
+
+    // DeepSeek 需要 models.json 声明模型，桌面版才会在列表里显示 deepseek-flash
+    let catalog = sibling_path(&target, "models.json");
+    let catalog_opt = if kind == ModelKind::Deepseek {
+        if !catalog.is_file() {
+            logger.step(format!("❌ 未找到模型目录：{}", catalog.display()));
+            logger.step("缺少 models.json，桌面版不会显示 DeepSeek 模型，本次已中止");
+            done!(false, false, String::new(), None);
+        }
+        logger.step(format!("模型目录：{}", catalog.display()));
+        Some(catalog.as_path())
+    } else {
+        None
+    };
+
+    let merged = match merge_model(
+        &current,
+        template_text.as_deref(),
+        kind,
+        remembered_ref,
+        catalog_opt,
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            logger.step(format!("❌ {}", e));
+            logger.step("本次未修改任何文件");
+            done!(false, false, String::new(), None);
+        }
+    };
+    logger.step(format!(
+        "{} → {}（model_provider：{} → {}）",
+        if merged.prev_model.is_empty() {
+            "（无）"
+        } else {
+            merged.prev_model.as_str()
+        },
+        merged.model,
+        if merged.prev_provider.is_empty() {
+            "（无）"
+        } else {
+            merged.prev_provider.as_str()
+        },
+        merged.provider
+    ));
+    if merged.added_provider {
+        logger.step(format!("将新增 [model_providers.{}]（不删除原有 provider）", merged.provider));
+    }
+
+    // 3) 进程信息
     let image = {
         let s = process_name.trim();
         if s.is_empty() {
@@ -372,73 +1272,121 @@ pub fn run_switch(
     .to_string();
     logger.step(format!("进程：{}，启动入口：{}", image, app));
 
-    match std::fs::read_to_string(&target).ok().and_then(|t| parse_model(&t)) {
-        Some(current) => logger.step(format!("当前生效模型：{}", current)),
-        None => logger.step("当前 config.toml 不存在或没有 model 字段"),
-    }
-
     #[cfg(not(windows))]
     {
         logger.step("❌ 关闭/拉起进程目前仅支持 Windows");
-        done!(false, false, model);
+        done!(false, false, merged.model, None);
     }
 
-    // 1) 关闭 ChatGPT（含 codex.exe 等子进程）
+    // 4) 先备份，备份失败就停在这里（此时 ChatGPT 还开着，什么都没变）
+    let meta = SnapshotMeta {
+        created: crate::local_timestamp(),
+        from_model: merged.prev_model.clone(),
+        from_provider: merged.prev_provider.clone(),
+        from_catalog: merged.prev_catalog.clone().unwrap_or_default(),
+        from_desktop_efforts: merged.prev_desktop_efforts.clone().unwrap_or_default(),
+        from_effort: merged.prev_effort.clone().unwrap_or_default(),
+        to_effort: merged_doc_effort(&merged.text),
+        to_model: merged.model.clone(),
+        to_provider: merged.provider.clone(),
+        files: Vec::new(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let snapshot = match backup_before_switch(&target, &root, &meta, &mut logger) {
+        Ok(dir) => dir,
+        Err(e) => {
+            logger.step(format!("❌ {}", e));
+            logger.step("🧯 已中止：配置未改动，ChatGPT 未关闭");
+            done!(false, false, merged.model, None);
+        }
+    };
+
+    // 5) 关闭 ChatGPT（含 codex.exe 等子进程）
+    //
+    // 顺序：先确认关闭 → 再写配置 → 最后拉起。
+    // 之所以强调「确认关闭」：ChatGPT 在启动时把 config.toml 读进内存，
+    // 如果它还在运行（温和 taskkill 对它是无效的，实测会报 "can only be terminated
+    // forcefully"），那么写配置后它仍用旧配置；而随后的「拉起」又会因为进程本来就活着
+    // 而被误判为启动成功，导致界面一直停留在旧模型。
     if let Err(e) = codex::stop_process(&image, &mut logger) {
         logger.step(format!("❌ {}", e));
-        done!(false, false, model);
+        logger.step("配置未改动；可稍后重试");
+        done!(false, false, merged.model, Some(snapshot));
     }
 
-    // 2) 目标已经就是模板内容时没必要重复写
-    let already_same = std::fs::read(&target)
-        .map(|current| current == content)
-        .unwrap_or(false);
-    if already_same {
-        logger.step("config.toml 已是该模板内容，跳过备份与覆盖");
-    } else {
-        if target.exists() {
-            match backup_config(&target, backup_dir) {
-                Ok(backup) => logger.step(format!("已备份原文件 → {}", backup.display())),
-                Err(e) => {
-                    logger.step(format!("❌ {}", e));
-                    logger.step("为避免无备份覆盖，本次已中止");
-                    let launch_ok = relaunch(&app, &image, &mut logger);
-                    done!(false, launch_ok, model);
-                }
-            }
-        } else {
-            logger.step("目标 config.toml 不存在，跳过备份");
-        }
+    let original = std::fs::read(&target).ok();
 
-        if let Err(e) = write_config(&target, &content) {
-            logger.step(format!("❌ {}", e));
-            logger.step("正在重新拉起 ChatGPT（本次未改动 config.toml）…");
-            let launch_ok = relaunch(&app, &image, &mut logger);
-            done!(false, launch_ok, model);
+    // 6) 合并写入 + 回读校验，失败自动用本次备份回滚
+    let applied = (|| -> Result<(), String> {
+        if merged.text == current {
+            logger.step("config.toml 已是对应配置，跳过写入");
+            return Ok(());
         }
+        write_config_atomic(&target, merged.text.as_bytes())?;
+        let after = std::fs::read_to_string(&target)
+            .map_err(|e| format!("回读 {} 失败：{}", target.display(), e))?;
+        if after != merged.text {
+            return Err("回读校验失败：文件内容与预期不一致".to_string());
+        }
+        logger.step("✅ config.toml 已合并写入并校验通过");
+        Ok(())
+    })();
 
-        match std::fs::read(&target) {
-            Ok(written) if written == content => {
-                logger.step("✅ config.toml 已覆盖并校验通过")
-            }
-            Ok(_) => {
-                logger.step("❌ 回读校验失败：文件内容与模板不一致");
-                let launch_ok = relaunch(&app, &image, &mut logger);
-                done!(false, launch_ok, model);
-            }
-            Err(e) => {
-                logger.step(format!("❌ 回读 {} 失败：{}", target.display(), e));
-                let launch_ok = relaunch(&app, &image, &mut logger);
-                done!(false, launch_ok, model);
+    if let Err(e) = applied {
+        logger.step(format!("❌ {}", e));
+        let changed = match (&original, std::fs::read(&target).ok()) {
+            (Some(o), Some(c)) => *o != c,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if changed {
+            let backup_file = snapshot.join("config.toml");
+            match std::fs::copy(&backup_file, &target) {
+                Ok(_) => logger.step(format!("↩ 已从本次备份回滚：{}", backup_file.display())),
+                Err(e2) => logger.step(format!(
+                    "⚠ 自动回滚失败（{}），请手动把 {} 复制回 {}",
+                    e2,
+                    backup_file.display(),
+                    target.display()
+                )),
             }
         }
+        let launch_ok = relaunch(&app, &image, &mut logger);
+        done!(false, launch_ok, merged.model, Some(snapshot));
     }
 
-    // 3) 重新拉起 ChatGPT
+    prune_snapshots(&root, &mut logger);
+
+    // 7) 写入后再确认一次：如果 ChatGPT 又活过来了（例如被外部方式启动），
+    //    此刻它读的是新配置，无需再打断；只记录一下便于排查。
+    if codex::process_running(&image) {
+        logger.step("⚠ 写入后检测到 ChatGPT 在运行，若界面仍是旧模型请手动重开一次");
+    }
+
+    // 7) 同步桌面版的模型选择（界面标签看的是它自己的状态，不看 config.toml）
+    let effort = current_effort(&target);
+    sync_composer_selection(&target, &merged.model, &effort, &mut logger);
+
+    // 记录配置落盘时间，用来校验「拉起后的进程确实读过新配置」
+    let written_at = std::fs::metadata(&target)
+        .and_then(|m| m.modified())
+        .unwrap_or_else(|_| std::time::SystemTime::now());
+
+    // 8) 重新拉起 ChatGPT
     let launch_ok = match codex::start_app(&app, &image, &mut logger) {
         Ok(()) => {
             logger.step(format!("✅ 已使用 {} 模型启动 ChatGPT", kind.label()));
-            true
+            // 校验：新起的进程必须在配置写入之后才启动，否则它读的是旧配置
+            match codex::latest_process_start(&image) {
+                Some(started) if started + Duration::from_secs(2) < written_at => {
+                    logger.step(
+                        "⚠ ChatGPT 进程比配置更早启动，可能仍在用旧配置；\
+                         若界面仍显示旧模型，请手动退出 ChatGPT 再重新打开。",
+                    );
+                    false
+                }
+                _ => true,
+            }
         }
         Err(e) => {
             logger.step(format!("⚠ {}", e));
@@ -446,6 +1394,152 @@ pub fn run_switch(
         }
     };
 
+    done!(true, launch_ok, merged.model, Some(snapshot))
+}
+
+/// 从快照记录里找出「切到 DeepSeek 之前」的 GPT 配置（model, provider, catalog）。
+/// 取最近一份 `to_provider == deepseek` 且 `from_provider` 不是 deepseek 的快照。
+fn remembered_gpt_config(root: &Path) -> Option<Remembered> {
+    let entries = std::fs::read_dir(root).ok()?;
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs.iter().rev() {
+        let Some(meta) = read_meta(dir) else { continue };
+        if !meta.to_provider.eq_ignore_ascii_case(PROVIDER_KEY) {
+            continue;
+        }
+        if is_provider_of(&meta.from_provider) || meta.from_model.trim().is_empty() {
+            continue;
+        }
+        return Some(Remembered {
+            model: meta.from_model,
+            provider: meta.from_provider,
+            catalog: if meta.from_catalog.trim().is_empty() {
+                None
+            } else {
+                Some(meta.from_catalog)
+            },
+            desktop_efforts: if meta.from_desktop_efforts.trim().is_empty() {
+                None
+            } else {
+                Some(meta.from_desktop_efforts)
+            },
+            effort: if meta.from_effort.trim().is_empty() {
+                None
+            } else {
+                Some(meta.from_effort)
+            },
+            target_effort: None,
+        });
+    }
+    None
+}
+
+/// 找某个 provider 上次切换完成时使用的推理档位（用于切回时恢复）
+fn remembered_effort_for(root: &Path, provider: &str) -> Option<String> {
+    let entries = std::fs::read_dir(root).ok()?;
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs.iter().rev() {
+        let Some(meta) = read_meta(dir) else { continue };
+        if !meta.to_provider.eq_ignore_ascii_case(provider) {
+            continue;
+        }
+        let e = meta.to_effort.trim();
+        if !e.is_empty() {
+            return Some(e.to_string());
+        }
+    }
+    None
+}
+
+/// 还原某一份切换前备份：先另存当前配置，再用备份覆盖并校验，最后重启 ChatGPT
+pub fn run_restore_snapshot(
+    snapshot: &Path,
+    config_path: &str,
+    process_name: &str,
+    app_id: &str,
+    backup_dir: &Path,
+    progress: &mut dyn FnMut(String),
+) -> Outcome {
+    let mut logger = Logger::new(progress);
+
+    macro_rules! done {
+        ($success:expr, $launch:expr, $model:expr) => {
+            return Outcome {
+                success: $success,
+                launch_ok: $launch,
+                model: $model,
+                restored: true,
+                backup_dir: Some(snapshot.to_path_buf()),
+                log: std::mem::take(&mut logger.lines),
+            }
+        };
+    }
+
+    let target = resolve_config_path(config_path);
+    logger.step(format!("准备还原：{}", snapshot.display()));
+    logger.step(format!("目标文件：{}", target.display()));
+
+    let image = {
+        let s = process_name.trim();
+        if s.is_empty() {
+            codex::DEFAULT_PROCESS_NAME
+        } else {
+            s
+        }
+    }
+    .to_string();
+    let app = {
+        let s = app_id.trim();
+        if s.is_empty() {
+            codex::DEFAULT_APP_ID
+        } else {
+            s
+        }
+    }
+    .to_string();
+
+    // 先校验备份再动进程
+    if !snapshot.join("config.toml").is_file() {
+        logger.step("❌ 备份里没有 config.toml");
+        done!(false, false, String::new());
+    }
+
+    #[cfg(not(windows))]
+    {
+        logger.step("❌ 关闭/拉起进程目前仅支持 Windows");
+        done!(false, false, String::new());
+    }
+
+    if let Err(e) = codex::stop_process(&image, &mut logger) {
+        logger.step(format!("❌ {}", e));
+        done!(false, false, String::new());
+    }
+
+    let root = snapshot_root(backup_dir);
+    if let Err(e) = restore_from_snapshot(snapshot, &target, &root, &mut logger) {
+        logger.step(format!("❌ {}", e));
+        let launch_ok = relaunch(&app, &image, &mut logger);
+        done!(false, launch_ok, String::new());
+    }
+
+    let model = current_model(config_path).unwrap_or_default();
+    let launch_ok = match codex::start_app(&app, &image, &mut logger) {
+        Ok(()) => true,
+        Err(e) => {
+            logger.step(format!("⚠ {}", e));
+            false
+        }
+    };
     done!(true, launch_ok, model)
 }
 
@@ -455,19 +1549,70 @@ pub fn run_switch(
 mod tests {
     use super::*;
 
+
+    /// 测试用的 models.json（真实存在，供 model_catalog_json 校验）
+    fn cat() -> PathBuf {
+        let p = std::env::temp_dir().join("aicode-test-models.json");
+        let _ = std::fs::write(&p, "{\"models\":[]}");
+        p
+    }
+
     fn temp_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("codex-model-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
+    /// 一份贴近真实、带大量「与模型无关」配置的 config.toml
+    const RICH_CONFIG: &str = r#"model_provider = "acc"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "high"
+preferred_auth_method = "apikey"
+
+notify = [ "C:\\Program Files\\WindowsApps\\OpenAI.Codex\\codex-computer-use.exe", "turn-ended" ]
+
+[model_providers.acc]
+name = "acc"
+base_url = "https://aicode.cat"
+wire_api = "responses"
+requires_openai_auth = true
+
+[desktop]
+sansFontSize = 14
+
+[mcp_servers.gitnexus]
+command = "cmd"
+args = ["/c", "npx", "-y", "gitnexus@latest", "mcp"]
+
+[mcp_servers.node_repl.env]
+CODEX_HOME = 'C:\Users\demo\.codex'
+
+[windows]
+sandbox = "elevated"
+
+[projects.'c:\workspace\demo']
+trust_level = "trusted"
+
+[projects.'g:\develop\finance']
+trust_level = "trusted"
+"#;
+
+    const DEEPSEEK_TEMPLATE: &str = r#"model = "deepseek-flash"
+
+[model_providers.deepseek]
+name = "deepseek"
+base_url = "https://api.deepseek.com/"
+wire_api = "responses"
+experimental_bearer_token = "sk-test"
+"#;
+
     #[test]
-    fn parses_model_only() {
+    fn parses_top_level_model_only() {
         let text = "# model = \"commented-out\"\n\
                     model_provider = \"acc\"\n\
                     model = 'gpt-6.1-sol'\n\
                     [model_providers.acc]\n\
-                    name = \"acc\"\n";
+                    model = \"should-not-win\"\n";
         assert_eq!(parse_model(text).as_deref(), Some("gpt-6.1-sol"));
     }
 
@@ -485,58 +1630,561 @@ mod tests {
     }
 
     #[test]
-    fn rejects_gpt_template_without_model() {
-        assert!(validate_template(ModelKind::Gpt, "[model_providers.acc]\nname = \"acc\"\n").is_err());
+    fn gpt_template_never_warns_about_deepseek() {
+        // 回归：GPT 不需要模板，绝不能报「缺少 [model_providers.deepseek]」
+        let info = inspect_template(ModelKind::Gpt);
+        assert_ne!(info.kind, ModelKind::Deepseek);
+        assert!(
+            info.warning.is_empty(),
+            "GPT 卡片不应出现模板警告，实际：{}",
+            info.warning
+        );
+        assert!(validate_template(ModelKind::Gpt, "whatever").is_ok());
     }
 
     #[test]
-    fn rejects_deepseek_placeholder_token() {
-        let text = "model = \"deepseek-flash\"\n\
-                    [model_providers.deepseek]\n\
-                    experimental_bearer_token = \"<你的 DeepSeek API Key>\"\n";
+    fn deepseek_template_still_validated() {
+        // DeepSeek 仍然要严格校验：缺 base_url 必须报错
+        let text = "[model_providers.deepseek]\nname = \"deepseek\"\n";
         let err = validate_template(ModelKind::Deepseek, text).unwrap_err();
-        assert!(err.contains("占位符"), "unexpected: {err}");
+        assert!(err.contains("base_url"), "unexpected: {err}");
     }
 
     #[test]
-    fn rejects_deepseek_without_token() {
-        let text = "model = \"deepseek-flash\"\n[model_providers.deepseek]\nname = \"deepseek\"\n";
-        assert!(validate_template(ModelKind::Deepseek, text).is_err());
+    fn rejects_template_without_base_url() {
+        let text = "[model_providers.deepseek]\nname = \"deepseek\"\n";
+        let err = validate_template(ModelKind::Deepseek, text).unwrap_err();
+        assert!(err.contains("base_url"), "unexpected: {err}");
     }
 
     #[test]
-    fn accepts_deepseek_with_token() {
-        let text = "model = \"deepseek-flash\"\n\
-                    [model_providers.deepseek]\n\
-                    experimental_bearer_token = \"sk-abcdef123456\"\n";
+    fn rejects_template_with_wrong_wire_api() {
+        let text = "[model_providers.deepseek]\nbase_url = \"https://api.deepseek.com\"\nwire_api = \"chat\"\n";
+        let err = validate_template(ModelKind::Deepseek, text).unwrap_err();
+        assert!(err.contains("responses"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn accepts_valid_template() {
         assert_eq!(
-            validate_template(ModelKind::Deepseek, text).unwrap(),
+            validate_template(ModelKind::Deepseek, DEEPSEEK_TEMPLATE).unwrap(),
             "deepseek-flash"
         );
     }
 
+    /// 核心验收：GPT → DeepSeek → GPT 之后，除模型三处外逐行不变
     #[test]
-    fn accepts_deepseek_with_env_key() {
-        let text = "model = \"deepseek-flash\"\n\
-                    [model_providers.deepseek]\n\
-                    env_key = \"DEEPSEEK_API_KEY\"\n";
-        assert!(validate_template(ModelKind::Deepseek, text).is_ok());
+    fn round_trip_keeps_unrelated_config() {
+        let to_ds =
+            merge_model(RICH_CONFIG, Some(DEEPSEEK_TEMPLATE), ModelKind::Deepseek, None, Some(cat().as_path())).unwrap();
+        assert_eq!(to_ds.model, "deepseek-flash");
+        assert_eq!(to_ds.provider, "deepseek");
+        assert!(to_ds.added_provider);
+
+        // 真实流程：切到 DeepSeek 时记录了「切换前」的模型名，切回时用它
+        let back = merge_model(
+            &to_ds.text,
+            None,
+            ModelKind::Gpt,
+            Some(&Remembered {
+                model: to_ds.prev_model.clone(),
+                provider: to_ds.prev_provider.clone(),
+                catalog: to_ds.prev_catalog.clone(),
+                desktop_efforts: to_ds.prev_desktop_efforts.clone(),
+                effort: None,
+                target_effort: None,
+            }),
+            Some(cat().as_path()),
+        )
+        .unwrap();
+        assert_eq!(back.model, "gpt-6.2-sol", "应沿用切换前的模型名");
+        assert_eq!(back.provider, "acc");
+
+        // 逐行比对：只允许 model 行不同，以及新增的 [model_providers.deepseek] 段。
+        // 保留 deepseek provider 段是刻意设计——下次切换不用重新写，且不影响 acc。
+        let skip_sections = ["model_providers.deepseek"];
+        let filtered = |text: &str| -> Vec<String> {
+            let mut out = Vec::new();
+            let mut skip = false;
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('[') {
+                    skip = skip_sections
+                        .iter()
+                        .any(|s| trimmed.starts_with(&format!("[{}]", s)));
+                }
+                if !skip {
+                    out.push(line.to_string());
+                }
+            }
+            out
+        };
+
+        let original = filtered(RICH_CONFIG);
+        let result = filtered(&back.text);
+        assert_eq!(
+            original.len(),
+            result.len(),
+            "行数变化说明有多余内容被增删\n--- before ---\n{}\n--- after ---\n{}",
+            RICH_CONFIG,
+            back.text
+        );
+        for (a, b) in original.iter().zip(result.iter()) {
+            if a.starts_with("model =") {
+                continue;
+            }
+            assert_eq!(a, b, "非模型行被改动");
+        }
+        // DeepSeek provider 段保留，不影响 acc
+        assert!(back.text.contains("[model_providers.acc]"));
+        assert!(back.text.contains("[model_providers.deepseek]"));
+        assert!(back.text.contains("[projects.'c:\\workspace\\demo']"));
+        assert!(back.text.contains("[mcp_servers.gitnexus]"));
+        assert!(back.text.contains("[windows]"));
     }
 
     #[test]
-    fn backs_up_and_writes_config() {
+    fn deepseek_writes_model_catalog_json() {
+        let cat = cat();
+        let to_ds = merge_model(
+            RICH_CONFIG,
+            Some(DEEPSEEK_TEMPLATE),
+            ModelKind::Deepseek,
+            None,
+            Some(cat.as_path()),
+        )
+        .unwrap();
+
+        // 必须写入绝对路径的 model_catalog_json，桌面版才认识 deepseek-flash
+        let doc = to_ds.text.parse::<toml_edit::DocumentMut>().unwrap();
+        let written = doc
+            .get("model_catalog_json")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert_eq!(written, cat.to_string_lossy());
+        assert!(to_ds.prev_catalog.is_none(), "原配置没有该键，应记录为 None");
+
+        // 切回 GPT 时应删掉这个键，恢复原状
+        let back = merge_model(
+            &to_ds.text,
+            None,
+            ModelKind::Gpt,
+            Some(&Remembered {
+                model: to_ds.prev_model.clone(),
+                provider: to_ds.prev_provider.clone(),
+                catalog: None,
+                desktop_efforts: None,
+                effort: None,
+                target_effort: None,
+            }),
+            Some(cat.as_path()),
+        )
+        .unwrap();
+        assert!(
+            !back.text.contains("model_catalog_json"),
+            "切回 GPT 后不应残留 model_catalog_json：\n{}",
+            back.text
+        );
+    }
+
+    #[test]
+    fn deepseek_merges_desktop_reasoning_efforts() {
+        let template = "model = \"deepseek-flash\"\n\
+                        [model_providers.deepseek]\n\
+                        base_url = \"https://api.deepseek.com/\"\n\
+                        wire_api = \"responses\"\n\
+                        [desktop]\n\
+                        enabled-reasoning-efforts = [\"low\", \"high\", \"max\"]\n";
+        let cat = cat();
+        let to_ds = merge_model(
+            RICH_CONFIG,
+            Some(template),
+            ModelKind::Deepseek,
+            None,
+            Some(cat.as_path()),
+        )
+        .unwrap();
+
+        let doc = to_ds.text.parse::<toml_edit::DocumentMut>().unwrap();
+        let arr = doc
+            .get("desktop")
+            .and_then(|t| t.get("enabled-reasoning-efforts"))
+            .and_then(|v| v.as_array())
+            .expect("应写入 [desktop].enabled-reasoning-efforts");
+        let got: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+        // 必须保留 none（界面上的 Off），否则会被客户端过滤、回落到 high
+        assert_eq!(got, vec!["none", "low", "high", "max"]);
+
+        // 原有 desktop 其他键必须保留
+        assert_eq!(
+            doc.get("desktop")
+                .and_then(|t| t.get("sansFontSize"))
+                .and_then(|v| v.as_integer()),
+            Some(14)
+        );
+
+        // 切回 GPT：该键应被移除
+        let back = merge_model(
+            &to_ds.text,
+            None,
+            ModelKind::Gpt,
+            Some(&Remembered {
+                model: to_ds.prev_model.clone(),
+                provider: to_ds.prev_provider.clone(),
+                catalog: None,
+                desktop_efforts: None,
+                effort: None,
+                target_effort: None,
+            }),
+            Some(cat.as_path()),
+        )
+        .unwrap();
+        assert!(
+            !back.text.contains("enabled-reasoning-efforts"),
+            "切回 GPT 后不应残留推理档位键：\n{}",
+            back.text
+        );
+        assert!(
+            back.text.contains("sansFontSize = 14"),
+            "desktop 其他键不应丢失"
+        );
+    }
+
+    #[test]
+    fn syncs_desktop_composer_selection() {
         let dir = temp_dir();
-        let target = dir.join("config.toml");
-        let backup_dir = dir.join("backup");
-        std::fs::write(&target, "model = \"old\"\n").unwrap();
+        let cfg = dir.join("config.toml");
+        std::fs::write(&cfg, RICH_CONFIG).unwrap();
+        let state = dir.join(".codex-global-state.json");
+        std::fs::write(
+            &state,
+            r#"{"electron-owner-atoms:signed-out":{"composer-recent-model-configurations-v1":[{"model":"gpt-6.2-sol","reasoningEffort":"high","serviceTier":null}]},"other":1}"#,
+        )
+        .unwrap();
 
-        let backup = backup_config(&target, &backup_dir).unwrap();
-        assert!(backup.exists());
-        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "model = \"old\"\n");
+        let mut sink = |_: String| {};
+        {
+            let mut logger = Logger::new(&mut sink);
+            sync_composer_selection(&cfg, "deepseek-flash", "high", &mut logger);
+        }
 
-        let new_content = b"model = \"new\"\n";
-        write_config(&target, new_content).unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), new_content);
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+        let arr = v["electron-owner-atoms:signed-out"]["composer-recent-model-configurations-v1"]
+            .as_array()
+            .unwrap();
+        assert_eq!(arr[0]["model"], "deepseek-flash", "应把目标模型放到最前");
+        assert_eq!(arr[0]["reasoningEffort"], "high");
+        // 其他 atom / 顶层键不能丢
+        assert_eq!(v["other"], 1);
+        assert!(
+            arr.iter().any(|x| x["model"] == "gpt-6.2-sol"),
+            "原有 GPT 选择应保留在列表里"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn composer_sync_is_noop_without_state_file() {
+        let dir = temp_dir();
+        let cfg = dir.join("config.toml");
+        std::fs::write(&cfg, RICH_CONFIG).unwrap();
+        let mut sink = |_: String| {};
+        let mut logger = Logger::new(&mut sink);
+        // 不应 panic、不应创建文件
+        sync_composer_selection(&cfg, "deepseek-flash", "high", &mut logger);
+        assert!(!dir.join(".codex-global-state.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpt_restores_reasoning_effort() {
+        let cur = "model = \"deepseek-flash\"\n\
+                   model_provider = \"deepseek\"\n\
+                   model_reasoning_effort = \"none\"\n\
+                   [model_providers.deepseek]\n\
+                   base_url = \"https://api.deepseek.com\"\n\
+                   [model_providers.acc]\n\
+                   base_url = \"https://aicode.cat\"\n";
+
+        // 没有记录时：DeepSeek 专用的 none 不能带给 GPT，回落默认 high
+        let m = merge_model(cur, None, ModelKind::Gpt, None, Some(cat().as_path())).unwrap();
+        assert!(
+            m.text.contains("model_reasoning_effort = \"high\""),
+            "切回 GPT 应回落 high：\n{}",
+            m.text
+        );
+
+        // 有记录时：用切换前记录的值
+        let remembered = Remembered {
+            model: "gpt-6.2-sol".into(),
+            provider: "acc".into(),
+            catalog: None,
+            desktop_efforts: None,
+            effort: Some("medium".into()),
+            target_effort: None,
+        };
+        let m2 = merge_model(cur, None, ModelKind::Gpt, Some(&remembered), Some(cat().as_path()))
+            .unwrap();
+        assert!(
+            m2.text.contains("model_reasoning_effort = \"medium\""),
+            "应使用记录的档位：\n{}",
+            m2.text
+        );
+    }
+
+    #[test]
+    fn deepseek_rejects_missing_catalog_file() {
+        let missing = std::env::temp_dir().join("aicode-no-such-models.json");
+        let err = merge_model(
+            RICH_CONFIG,
+            Some(DEEPSEEK_TEMPLATE),
+            ModelKind::Deepseek,
+            None,
+            Some(missing.as_path()),
+        )
+        .unwrap_err();
+        assert!(err.contains("不存在"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn deepseek_keeps_existing_provider_untouched() {
+        let to_ds =
+            merge_model(RICH_CONFIG, Some(DEEPSEEK_TEMPLATE), ModelKind::Deepseek, None, Some(cat().as_path())).unwrap();
+        assert!(to_ds.text.contains("base_url = \"https://aicode.cat\""));
+        assert!(to_ds.text.contains("[mcp_servers.node_repl.env]"));
+        assert!(to_ds.text.contains("CODEX_HOME"));
+    }
+
+    #[test]
+    fn gpt_falls_back_when_previous_missing() {
+        let empty = "model_provider = \"deepseek\"\n[model_providers.deepseek]\nbase_url = \"https://api.deepseek.com\"\n[model_providers.acc]\nbase_url = \"https://aicode.cat\"\n";
+        let merged = merge_model(empty, None, ModelKind::Gpt, None, Some(cat().as_path())).unwrap();
+        assert_eq!(merged.model, GPT_FALLBACK_MODEL);
+        assert_eq!(merged.provider, "acc");
+    }
+
+    #[test]
+    fn gpt_uses_remembered_over_current_deepseek_value() {
+        // 当前文件是 deepseek-flash，但记录了切换前是 gpt-6.2-sol
+        let current = "model = \"deepseek-flash\"\nmodel_provider = \"deepseek\"\n\
+                       [model_providers.deepseek]\nbase_url = \"https://api.deepseek.com\"\n\
+                       [model_providers.acc]\nbase_url = \"https://aicode.cat\"\n";
+        let merged =
+            merge_model(current, None, ModelKind::Gpt, Some(&Remembered { model: "gpt-6.2-sol".into(), provider: "acc".into(), catalog: None, desktop_efforts: None, effort: None, target_effort: None }), Some(cat().as_path())).unwrap();
+        assert_eq!(merged.model, "gpt-6.2-sol");
+        assert_eq!(merged.provider, "acc");
+    }
+
+    #[test]
+    fn gpt_errors_when_provider_missing() {
+        let text = "model = \"gpt-6.2-sol\"\nmodel_provider = \"acc\"\n";
+        let err = merge_model(text, None, ModelKind::Gpt, None, Some(cat().as_path())).unwrap_err();
+        assert!(err.contains("model_providers.acc"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn template_without_header_is_wrapped() {
+        let text = "base_url = \"https://api.deepseek.com\"\nwire_api = \"responses\"\n";
+        let merged = merge_model(RICH_CONFIG, Some(text), ModelKind::Deepseek, None, Some(cat().as_path())).unwrap();
+        assert!(merged.text.contains("[model_providers.deepseek]"));
+    }
+
+    #[test]
+    fn remembers_gpt_config_from_snapshot_meta() {
+        let dir = temp_dir();
+        let root = snapshot_root(&dir.join("backup"));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mk = |name: &str, from_m: &str, from_p: &str, to_m: &str, to_p: &str| {
+            let d = root.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("config.toml"), "model = \"x\"\n").unwrap();
+            let meta = SnapshotMeta {
+                created: name.into(),
+                from_model: from_m.into(),
+                from_provider: from_p.into(),
+                from_catalog: String::new(),
+                from_desktop_efforts: String::new(),
+                from_effort: String::new(),
+                to_effort: String::new(),
+                to_model: to_m.into(),
+                to_provider: to_p.into(),
+                files: vec![],
+                app_version: String::new(),
+            };
+            write_meta(&d, &meta).unwrap();
+        };
+        // 较早：gpt-6.2-sol → deepseek
+        mk("20260101_000000", "gpt-6.2-sol", "acc", "deepseek-flash", "deepseek");
+        // 较新：本来就是 deepseek → deepseek（不该被选中）
+        mk("20260102_000000", "deepseek-flash", "deepseek", "deepseek-flash", "deepseek");
+
+        let found = remembered_gpt_config(&root).expect("应能找到切换前的 GPT 配置");
+        assert_eq!(found.model, "gpt-6.2-sol");
+        assert_eq!(found.provider, "acc");
+        assert!(found.catalog.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn backups_config_models_auth_together() {
+        let dir = temp_dir();
+        let cfg = dir.join("config.toml");
+        std::fs::write(&cfg, RICH_CONFIG).unwrap();
+        std::fs::write(dir.join("models.json"), "{\"models\":[]}").unwrap();
+        std::fs::write(dir.join("auth.json"), "{\"OPENAI_API_KEY\":\"sk-x\"}").unwrap();
+
+        let root = snapshot_root(&dir.join("backup"));
+        let meta = SnapshotMeta {
+            created: "t".into(),
+            from_model: "gpt-6.2-sol".into(),
+            from_provider: "acc".into(),
+            from_catalog: String::new(),
+            from_desktop_efforts: String::new(),
+            from_effort: String::new(),
+            to_effort: String::new(),
+            to_model: "deepseek-flash".into(),
+            to_provider: "deepseek".into(),
+            files: Vec::new(),
+            app_version: "0.1.0".into(),
+        };
+        let mut sink = |_: String| {};
+        let mut logger = Logger::new(&mut sink);
+        let snap = backup_before_switch(&cfg, &root, &meta, &mut logger).unwrap();
+
+        for name in ["config.toml", "models.json", "auth.json"] {
+            assert!(snap.join(name).is_file(), "缺少备份文件 {name}");
+            assert!(snap.join(format!("{name}.sha256")).is_file(), "缺少校验文件 {name}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(snap.join("config.toml")).unwrap(),
+            RICH_CONFIG
+        );
+        let meta = read_meta(&snap).expect("meta.json 缺失");
+        assert_eq!(meta.from_model, "gpt-6.2-sol");
+        assert_eq!(meta.files.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_fails_when_config_missing() {
+        let dir = temp_dir();
+        let root = snapshot_root(&dir.join("backup"));
+        let meta = SnapshotMeta {
+            created: "t".into(),
+            from_model: String::new(),
+            from_provider: String::new(),
+            from_catalog: String::new(),
+            from_desktop_efforts: String::new(),
+            from_effort: String::new(),
+            to_effort: String::new(),
+            to_model: String::new(),
+            to_provider: String::new(),
+            files: Vec::new(),
+            app_version: String::new(),
+        };
+        let mut sink = |_: String| {};
+        let mut logger = Logger::new(&mut sink);
+        let err =
+            backup_before_switch(&dir.join("nope.toml"), &root, &meta, &mut logger).unwrap_err();
+        assert!(err.contains("已中止"), "unexpected: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_recovers_exact_bytes_and_keeps_current_copy() {
+        let dir = temp_dir();
+        let cfg = dir.join("config.toml");
+        std::fs::write(&cfg, RICH_CONFIG).unwrap();
+        let root = snapshot_root(&dir.join("backup"));
+
+        let meta = SnapshotMeta {
+            created: "t".into(),
+            from_model: "gpt-6.2-sol".into(),
+            from_provider: "acc".into(),
+            from_catalog: String::new(),
+            from_desktop_efforts: String::new(),
+            from_effort: String::new(),
+            to_effort: String::new(),
+            to_model: "deepseek-flash".into(),
+            to_provider: "deepseek".into(),
+            files: Vec::new(),
+            app_version: String::new(),
+        };
+        let mut sink = |_: String| {};
+        let snap = {
+            let mut logger = Logger::new(&mut sink);
+            backup_before_switch(&cfg, &root, &meta, &mut logger).unwrap()
+        };
+
+        // 模拟一次切换，然后还原
+        let merged = merge_model(RICH_CONFIG, Some(DEEPSEEK_TEMPLATE), ModelKind::Deepseek, None, Some(cat().as_path()))
+            .unwrap()
+            .text;
+        std::fs::write(&cfg, &merged).unwrap();
+        assert_ne!(std::fs::read_to_string(&cfg).unwrap(), RICH_CONFIG);
+
+        {
+            let mut logger = Logger::new(&mut sink);
+            restore_from_snapshot(&snap, &cfg, &root, &mut logger).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), RICH_CONFIG);
+        // 还原前应先把 DeepSeek 版本另存
+        let all = list_snapshots(&root);
+        assert_eq!(all.len(), 2, "还原前应另存一份当前配置");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_rejects_corrupted_backup() {
+        let dir = temp_dir();
+        let cfg = dir.join("config.toml");
+        std::fs::write(&cfg, RICH_CONFIG).unwrap();
+        let root = snapshot_root(&dir.join("backup"));
+        let meta = SnapshotMeta {
+            created: "t".into(),
+            from_model: String::new(),
+            from_provider: String::new(),
+            from_catalog: String::new(),
+            from_desktop_efforts: String::new(),
+            from_effort: String::new(),
+            to_effort: String::new(),
+            to_model: String::new(),
+            to_provider: String::new(),
+            files: Vec::new(),
+            app_version: String::new(),
+        };
+        let mut sink = |_: String| {};
+        let snap = {
+            let mut logger = Logger::new(&mut sink);
+            backup_before_switch(&cfg, &root, &meta, &mut logger).unwrap()
+        };
+        std::fs::write(snap.join("config.toml"), "model = \"tampered\"\n").unwrap();
+
+        let mut logger = Logger::new(&mut sink);
+        let err = restore_from_snapshot(&snap, &cfg, &root, &mut logger).unwrap_err();
+        assert!(err.contains("sha256"), "unexpected: {err}");
+        // 目标文件未被动过
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), RICH_CONFIG);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_keeps_latest_snapshots() {
+        let dir = temp_dir();
+        let root = snapshot_root(&dir.join("backup"));
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..(MAX_SNAPSHOTS + 3) {
+            let d = root.join(format!("20260101_0000{:02}", i));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("config.toml"), "model = \"gpt\"\n").unwrap();
+        }
+        let mut sink = |_: String| {};
+        let mut logger = Logger::new(&mut sink);
+        prune_snapshots(&root, &mut logger);
+        assert_eq!(list_snapshots(&root).len(), MAX_SNAPSHOTS);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -544,14 +2192,30 @@ mod tests {
     fn current_model_reads_file() {
         let dir = temp_dir();
         let target = dir.join("config.toml");
-        std::fs::write(&target, "model = \"deepseek-flash\"\n").unwrap();
+        std::fs::write(&target, RICH_CONFIG).unwrap();
         let model = current_model(target.to_str().unwrap()).unwrap();
-        assert_eq!(model, "deepseek-flash");
+        assert_eq!(model, "gpt-6.2-sol");
         assert!(current_model(dir.join("missing.toml").to_str().unwrap()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 手动验证：编译一个空转的假 ChatGPT.exe，验证 关闭 → 覆盖 config.toml → 拉起 链路。
+    #[test]
+    fn expands_tilde() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand_tilde("~/.codex/config.toml"), home.join(".codex/config.toml"));
+        assert_eq!(expand_tilde("~\\x.toml"), home.join("x.toml"));
+        assert_eq!(expand_tilde("C:\\x\\y.toml"), PathBuf::from("C:\\x\\y.toml"));
+    }
+
+    #[test]
+    fn sha256_matches_known_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    /// 手动验证：编译一个空转的假 ChatGPT.exe，验证 备份 → 关闭 → 合并 → 拉起 链路。
     /// 运行：cargo test -- --ignored --nocapture
     #[cfg(windows)]
     #[test]
@@ -579,13 +2243,13 @@ mod tests {
         std::thread::sleep(Duration::from_millis(800));
         assert!(codex::process_running("FakeCodexModel.exe"), "假进程没有起来");
 
-        let template = resolve_template(ModelKind::Gpt).expect("缺少 GPT 模板");
         let target = dir.join("config.toml");
-        std::fs::write(&target, "model = \"old\"\n").unwrap();
+        std::fs::write(&target, RICH_CONFIG).unwrap();
+        std::fs::write(dir.join("models.json"), "{}").unwrap();
 
         let mut lines = Vec::new();
         let outcome = run_switch(
-            ModelKind::Gpt,
+            ModelKind::Deepseek,
             target.to_str().unwrap(),
             "FakeCodexModel.exe",
             exe.to_str().unwrap(),
@@ -594,18 +2258,10 @@ mod tests {
         );
         assert!(outcome.success, "执行失败：{:?}", outcome.log);
         assert!(outcome.launch_ok, "未能拉起假进程：{:?}", outcome.log);
-        assert_eq!(
-            std::fs::read(&target).unwrap(),
-            std::fs::read(&template).unwrap(),
-            "config.toml 与模板不一致"
-        );
-        assert!(
-            std::fs::read_dir(dir.join("backup"))
-                .unwrap()
-                .next()
-                .is_some(),
-            "没有生成备份"
-        );
+        let written = std::fs::read_to_string(&target).unwrap();
+        assert!(written.contains("model = \"deepseek-flash\""));
+        assert!(written.contains("[projects.'c:\\workspace\\demo']"));
+        assert!(outcome.backup_dir.as_ref().unwrap().join("config.toml").is_file());
 
         let _ = dummy.wait();
         let _ = Command::new("taskkill")

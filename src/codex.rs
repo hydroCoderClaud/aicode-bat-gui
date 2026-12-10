@@ -364,18 +364,104 @@ fn restore_from_backup(
 
 #[cfg(windows)]
 pub(crate) fn process_running(image: &str) -> bool {
-    let filter = format!("IMAGENAME eq {}", image);
-    match Command::new("tasklist")
-        .args(["/FI", &filter, "/FO", "CSV", "/NH"])
-        .output()
-    {
-        Ok(out) => String::from_utf8_lossy(&out.stdout)
-            .to_lowercase()
-            .contains(&image.to_lowercase()),
-        Err(_) => false,
-    }
+    process_pids(image).map(|p| !p.is_empty()).unwrap_or(false)
 }
 
+/// 返回该镜像名下所有进程的 (pid, 启动时间)。
+/// 用启动时间来区分「旧实例」和「系统自动拉起的新实例」。
+#[cfg(windows)]
+pub(crate) fn process_pids(image: &str) -> Result<Vec<(u32, Option<std::time::SystemTime>)>, String> {
+    use std::collections::HashMap;
+
+    let filter = format!("IMAGENAME eq {}", image);
+    let out = Command::new("tasklist")
+        .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+        .output()
+        .map_err(|e| format!("执行 tasklist 失败：{}", e))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+
+    let mut pids: Vec<u32> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.starts_with('"') {
+            continue;
+        }
+        // CSV： "img","pid","session","sess#","mem"
+        let cols: Vec<&str> = line.split("\",\"").collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let pid_field = cols[1].trim_matches('"');
+        if let Ok(pid) = pid_field.parse::<u32>() {
+            pids.push(pid);
+        }
+    }
+    if pids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 拿启动时间：用 PowerShell（wmic 在新系统已被移除）
+    let mut starts: HashMap<u32, Option<std::time::SystemTime>> = HashMap::new();
+    let name = image.trim_end_matches(".exe").trim_end_matches(".EXE");
+    let ps_cmd = format!(
+        "Get-Process -Name '{}' -ErrorAction SilentlyContinue | ForEach-Object {{ \
+         $_.Id.ToString() + '|' + $_.StartTime.ToUniversalTime().ToString('o') }}",
+        name
+    );
+    // 写成临时脚本再 -File 执行，避免 -Command 的引号转义问题
+    if let Some(out) = run_powershell(&ps_cmd) {
+        for line in out.lines() {
+            let Some((pid_s, iso)) = line.trim().split_once('|') else {
+                continue;
+            };
+            if let Ok(pid) = pid_s.trim().parse::<u32>() {
+                starts.insert(pid, parse_iso_time(iso.trim()));
+            }
+        }
+    }
+
+    let result = pids
+        .into_iter()
+        .map(|pid| (pid, starts.get(&pid).copied().flatten()))
+        .collect();
+    Ok(result)
+}
+
+/// 解析 PowerShell `ToString('o')` 的时间，形如 2026-12-11T00:06:17.1234567Z
+fn parse_iso_time(raw: &str) -> Option<std::time::SystemTime> {
+    let raw = raw.trim().trim_end_matches('Z');
+    let (date, time) = raw.split_once('T')?;
+    let mut dp = date.split('-');
+    let y: i64 = dp.next()?.parse().ok()?;
+    let mo: i64 = dp.next()?.parse().ok()?;
+    let d: i64 = dp.next()?.parse().ok()?;
+    let mut tp = time.split(':');
+    let h: i64 = tp.next()?.parse().ok()?;
+    let mi: i64 = tp.next()?.parse().ok()?;
+    let sec_part = tp.next()?;
+    let s: i64 = sec_part.split('.').next()?.parse().ok()?;
+
+    let secs = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s;
+    if secs < 0 {
+        return None;
+    }
+    Some(std::time::UNIX_EPOCH + Duration::from_secs(secs as u64))
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// 关闭进程，并确认它「持续」消失一段时间。
+///
+/// ChatGPT 是 AppX 应用，被结束后 Windows 可能自动把它拉起来（读到的还是旧配置），
+/// 所以必须等进程稳定消失后再返回，否则后续写入与重启会与自动拉起的实例打架。
 #[cfg(windows)]
 pub(crate) fn stop_process(image: &str, logger: &mut Logger) -> Result<(), String> {
     if !process_running(image) {
@@ -386,13 +472,9 @@ pub(crate) fn stop_process(image: &str, logger: &mut Logger) -> Result<(), Strin
     logger.step(format!("正在关闭 {} 及其子进程…", image));
     // 先温和关闭（WM_CLOSE），让程序自己收尾
     let _ = Command::new("taskkill").args(["/IM", image, "/T"]).output();
-    let graceful_deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < graceful_deadline {
-        if !process_running(image) {
-            logger.step("✅ ChatGPT 已退出");
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(250));
+    if wait_gone_stable(image, Duration::from_secs(6), Duration::from_millis(600)) {
+        logger.step("✅ ChatGPT 已退出");
+        return Ok(());
     }
 
     logger.step("温和关闭超时，改为强制结束…");
@@ -401,21 +483,74 @@ pub(crate) fn stop_process(image: &str, logger: &mut Logger) -> Result<(), Strin
         .output()
         .map_err(|e| format!("执行 taskkill 失败：{}", e))?;
 
-    let force_deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < force_deadline {
-        if !process_running(image) {
-            logger.step("✅ ChatGPT 已强制退出");
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(150));
+    if wait_gone_stable(image, Duration::from_secs(8), Duration::from_millis(800)) {
+        logger.step("✅ ChatGPT 已强制退出");
+        return Ok(());
     }
 
     let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if detail.is_empty() {
-        Err(format!("{} 仍在运行，无法安全修改 auth.json", image))
+        Err(format!("{} 仍在运行或被系统自动重新拉起，无法安全修改配置", image))
     } else {
         Err(format!("{} 仍在运行：{}", image, detail))
     }
+}
+
+/// 执行一段 PowerShell 并返回 stdout；脚本写入临时文件后用 -File 执行，
+/// 避免 -Command 对引号/特殊字符的转义坑。
+#[cfg(windows)]
+fn run_powershell(script: &str) -> Option<String> {
+    use std::io::Write;
+
+    let path = std::env::temp_dir().join(format!("aicode-probe-{}.ps1", uuid::Uuid::new_v4()));
+    {
+        let mut f = std::fs::File::create(&path).ok()?;
+        // PowerShell 需要 UTF-8 BOM 才能正确识别中文/路径
+        f.write_all(b"\xEF\xBB\xBF").ok()?;
+        f.write_all(script.as_bytes()).ok()?;
+    }
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&path)
+        .output()
+        .ok();
+    let _ = std::fs::remove_file(&path);
+    let out = out?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// 最近一次启动的主进程时间（用于确认新进程读过新配置）
+#[cfg(windows)]
+pub(crate) fn latest_process_start(image: &str) -> Option<std::time::SystemTime> {
+    process_pids(image)
+        .ok()?
+        .into_iter()
+        .filter_map(|(_, t)| t)
+        .max()
+}
+
+/// 在 `total` 时间内，要求进程「连续 `stable` 时长都不存在」才算真的退出。
+#[cfg(windows)]
+fn wait_gone_stable(image: &str, total: Duration, stable: Duration) -> bool {
+    let deadline = Instant::now() + total;
+    let mut gone_since: Option<Instant> = None;
+    while Instant::now() < deadline {
+        if process_running(image) {
+            gone_since = None;
+            // 发现又被拉起来了：再杀一次
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/IM", image])
+                .output();
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+        let since = *gone_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= stable {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    !process_running(image)
 }
 
 #[cfg(windows)]
@@ -435,7 +570,7 @@ pub(crate) fn start_app(app: &str, image: &str, logger: &mut Logger) -> Result<(
             .map_err(|e| format!("调用 explorer 启动 ChatGPT 失败：{}", e))?;
     }
 
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if process_running(image) {
             logger.step("✅ ChatGPT 已启动");
@@ -443,7 +578,7 @@ pub(crate) fn start_app(app: &str, image: &str, logger: &mut Logger) -> Result<(
         }
         std::thread::sleep(Duration::from_millis(300));
     }
-    Err("已发出启动命令，但 20 秒内未检测到 ChatGPT 进程".to_string())
+    Err("已发出启动命令，但 30 秒内未检测到 ChatGPT 进程".to_string())
 }
 
 #[cfg(not(windows))]
