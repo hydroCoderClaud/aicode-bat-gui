@@ -229,7 +229,7 @@ struct KcEditForm {
     fields:    Vec<(String, String)>,   // 有序键值对
 }
 
-/// 历史 Key 的「来源/备注」行内编辑状态
+/// Key 记录列表的「来源/备注」行内编辑状态
 #[derive(Clone, Default)]
 struct CodexHistoryEdit {
     key:    String,
@@ -857,13 +857,9 @@ impl LauncherApp {
 
         let mut do_read = false;
         let mut do_save = false;
-        let mut do_swap = false;
         let mut do_restart = false;
         let mut do_switch = false;
         let mut do_add_history = false;
-        let mut do_save_old_history = false;
-        let mut do_save_new_history = false;
-        let mut fill_old: Option<usize> = None;
         let mut fill_new: Option<usize> = None;
         let mut delete_history: Option<usize> = None;
         let mut start_source_edit: Option<usize> = None;
@@ -875,8 +871,9 @@ impl LauncherApp {
                 ui.heading("Codex 换 Key");
                 ui.label(
                     egui::RichText::new(
-                        "关闭 ChatGPT 桌面版 → 用 newkey 替换 ~/.codex/auth.json 中的 OPENAI_API_KEY \
-                         → 重新拉起 ChatGPT。成功后 oldkey / newkey 自动互换，再点一次即可切回。",
+                        "关闭 ChatGPT 桌面版 → 把 ~/.codex/auth.json 里的 OPENAI_API_KEY \
+                         改成「替换为」的 key → 重新拉起 ChatGPT。成功后「当前 key」和「替换为」\
+                         自动对调，再点一次即可换回。",
                     )
                     .size(13.0)
                     .weak(),
@@ -907,12 +904,12 @@ impl LauncherApp {
                             != self.config_mgr.data.global.codex_new_key.trim()
                     {
                         ui.label(
-                            egui::RichText::new("⚠ 与 oldkey/newkey 不一致")
+                            egui::RichText::new("⚠ 与「当前 key / 替换为」不一致")
                                 .small()
                                 .color(egui::Color32::from_rgb(200, 80, 40)),
                         )
                         .on_hover_text(
-                            "auth.json 的当前 Key 既不是 oldkey 也不是 newkey；执行前建议点「读取」同步",
+                            "auth.json 的当前 Key 既不是「当前 key」也不是「替换为」；执行前建议点「读取」同步",
                         );
                     }
                     if ui
@@ -943,12 +940,12 @@ impl LauncherApp {
                         .spacing([8.0, 6.0])
                         .min_col_width(60.0)
                         .show(ui, |ui| {
-                            ui.label("oldkey:");
+                            ui.label("当前 key:");
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     let old = self.config_mgr.data.global.codex_old_key.clone();
-                                    if ui.small_button("📋").on_hover_text("复制 oldkey").clicked() {
+                                    if ui.small_button("📋").on_hover_text("复制当前 key").clicked() {
                                         ui.output_mut(|o| o.copied_text = old);
                                     }
                                     let eye = if self.codex_keys_visible { "🙈" } else { "👁" };
@@ -964,7 +961,7 @@ impl LauncherApp {
                                             &mut self.config_mgr.data.global.codex_old_key,
                                         )
                                         .password(!self.codex_keys_visible)
-                                        .hint_text("当前正在使用的 key")
+                                        .hint_text("auth.json 里正在使用的 key")
                                         .desired_width(ui.available_width()),
                                     );
                                     if resp.changed() {
@@ -974,12 +971,12 @@ impl LauncherApp {
                             );
                             ui.end_row();
 
-                            ui.label("newkey:");
+                            ui.label("替换为 key:");
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     let new = self.config_mgr.data.global.codex_new_key.clone();
-                                    if ui.small_button("📋").on_hover_text("复制 newkey").clicked() {
+                                    if ui.small_button("📋").on_hover_text("复制「替换为」的 key").clicked() {
                                         ui.output_mut(|o| o.copied_text = new);
                                     }
                                     let eye = if self.codex_keys_visible { "🙈" } else { "👁" };
@@ -995,7 +992,7 @@ impl LauncherApp {
                                             &mut self.config_mgr.data.global.codex_new_key,
                                         )
                                         .password(!self.codex_keys_visible)
-                                        .hint_text("要切换到的 key")
+                                        .hint_text("要写入 auth.json 的新 key")
                                         .desired_width(ui.available_width()),
                                     );
                                     if resp.changed() {
@@ -1006,32 +1003,14 @@ impl LauncherApp {
                             ui.end_row();
                         });
 
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button("🔁 仅互换输入框")
-                            .on_hover_text("只互换 oldkey/newkey 两个输入框，不修改 auth.json")
-                            .clicked()
-                        {
-                            do_swap = true;
-                        }
-                        ui.label(
-                            egui::RichText::new(
-                                "不碰 auth.json；真正替换 key 请点下方「🚀 换 Key」",
-                            )
-                            .size(12.0)
-                            .weak(),
-                        );
-                    });
-
                     ui.add_space(6.0);
-                    egui::CollapsingHeader::new("🗂 历史 Key（避免遗忘）")
+                    egui::CollapsingHeader::new("Key 记录列表")
                         .default_open(true)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.codex_history_input)
-                                        .hint_text("粘贴要保存的 key")
+                                        .hint_text("粘贴要记录的 key")
                                         .desired_width(220.0),
                                 );
                                 ui.add(
@@ -1041,26 +1020,12 @@ impl LauncherApp {
                                     .hint_text("来源/备注（可选）")
                                     .desired_width(140.0),
                                 );
-                                if ui.button("➕ 添加").clicked() {
+                                if ui
+                                    .button("➕ 添加")
+                                    .on_hover_text("只加进下面的记录列表，不会写入 auth.json")
+                                    .clicked()
+                                {
                                     do_add_history = true;
-                                }
-                                if ui
-                                    .button("存入 oldkey")
-                                    .on_hover_text(
-                                        "把当前 oldkey 存入历史（来源默认填 oldkey，可先用左边的来源框自定义）",
-                                    )
-                                    .clicked()
-                                {
-                                    do_save_old_history = true;
-                                }
-                                if ui
-                                    .button("存入 newkey")
-                                    .on_hover_text(
-                                        "把当前 newkey 存入历史（来源默认填 newkey，可先用左边的来源框自定义）",
-                                    )
-                                    .clicked()
-                                {
-                                    do_save_new_history = true;
                                 }
                             });
 
@@ -1070,7 +1035,7 @@ impl LauncherApp {
                             if history.is_empty() {
                                 ui.label(
                                     egui::RichText::new(
-                                        "（暂无历史 Key，可粘贴 key 后点「➕ 添加」）",
+                                        "（暂无记录，可粘贴 key 后点「➕ 添加」）",
                                     )
                                     .size(12.0)
                                     .weak(),
@@ -1135,7 +1100,7 @@ impl LauncherApp {
                                                             .weak(),
                                                     );
                                                     if ui
-                                                        .small_button("✎")
+                                                        .small_button("编辑")
                                                         .on_hover_text("编辑来源/备注")
                                                         .clicked()
                                                     {
@@ -1150,7 +1115,7 @@ impl LauncherApp {
                                                     |ui| {
                                                         if ui
                                                             .small_button("🗑")
-                                                            .on_hover_text("从历史中删除")
+                                                            .on_hover_text("从记录列表中删除")
                                                             .clicked()
                                                         {
                                                             delete_history = Some(i);
@@ -1180,18 +1145,11 @@ impl LauncherApp {
                                                             }
                                                         }
                                                         if ui
-                                                            .small_button("→new")
-                                                            .on_hover_text("填入 newkey")
+                                                            .small_button("→替换")
+                                                            .on_hover_text("填入「替换为 key」输入框，不写 auth.json")
                                                             .clicked()
                                                         {
                                                             fill_new = Some(i);
-                                                        }
-                                                        if ui
-                                                            .small_button("→old")
-                                                            .on_hover_text("填入 oldkey")
-                                                            .clicked()
-                                                        {
-                                                            fill_old = Some(i);
                                                         }
                                                     },
                                                 );
@@ -1201,7 +1159,8 @@ impl LauncherApp {
                             }
                             ui.label(
                                 egui::RichText::new(
-                                    "历史 Key 只保存在本机的 launcher_config.json 中",
+                                    "记录列表只保存在本机的 launcher_config.json 中，\
+                                     仅用于查看 / 复制 / 填入「替换为 key」，不会修改 auth.json",
                                 )
                                 .size(12.0)
                                 .weak(),
@@ -1217,7 +1176,8 @@ impl LauncherApp {
                 );
                 ui.label(
                     egui::RichText::new(
-                        "执行顺序：关闭进程 → 备份并替换 auth.json → 互换 oldkey/newkey → 拉起 ChatGPT",
+                        "执行顺序：关闭 ChatGPT → 备份并替换 auth.json → 重新拉起 ChatGPT → \
+                         自动对调「当前 key / 替换为」",
                     )
                     .size(12.0)
                     .weak(),
@@ -1255,7 +1215,7 @@ impl LauncherApp {
                     );
                     if ui
                         .add_enabled(can_start, run_btn)
-                        .on_hover_text("真正把 ~/.codex/auth.json 里的 OPENAI_API_KEY 改成 newkey")
+                        .on_hover_text("真正把 ~/.codex/auth.json 里的 OPENAI_API_KEY 改成「替换为」的 key")
                         .clicked()
                     {
                         do_switch = true;
@@ -1267,14 +1227,14 @@ impl LauncherApp {
                 });
                 ui.label(
                     egui::RichText::new(
-                        "「仅重启」只关闭并重新拉起 ChatGPT，不读取、不修改 auth.json，也不互换 key。",
+                        "「仅重启」只关闭并重新拉起 ChatGPT，不读取、不修改 auth.json，也不动「当前 key / 替换为」。",
                     )
                     .size(12.0)
                     .weak(),
                 );
                 ui.label(
                     egui::RichText::new(
-                        "「替换 auth.json」会先备份原文件，再写入 newkey 并回读校验；只有这一步会真正改 key。",
+                        "「替换 auth.json」会先备份原文件，再写入「替换为」的 key 并回读校验；只有这一步会真正改 key。",
                     )
                     .size(12.0)
                     .weak(),
@@ -1355,44 +1315,10 @@ impl LauncherApp {
             let input = self.codex_history_input.trim().to_string();
             let source = self.codex_history_source_input.trim().to_string();
             if input.is_empty() {
-                self.status = "❌ 请先粘贴要保存的 key".into();
+                self.status = "❌ 请先粘贴要记录的 key".into();
             } else if self.add_key_history(&input, &source) {
                 self.codex_history_input.clear();
                 self.codex_history_source_input.clear();
-            }
-        }
-        if do_save_old_history {
-            let key = self.config_mgr.data.global.codex_old_key.clone();
-            let source = {
-                let s = self.codex_history_source_input.trim();
-                if s.is_empty() { "oldkey".to_string() } else { s.to_string() }
-            };
-            if self.add_key_history(&key, &source) {
-                self.codex_history_source_input.clear();
-            }
-        }
-        if do_save_new_history {
-            let key = self.config_mgr.data.global.codex_new_key.clone();
-            let source = {
-                let s = self.codex_history_source_input.trim();
-                if s.is_empty() { "newkey".to_string() } else { s.to_string() }
-            };
-            if self.add_key_history(&key, &source) {
-                self.codex_history_source_input.clear();
-            }
-        }
-        if let Some(i) = fill_old {
-            if let Some(key) = self
-                .config_mgr
-                .data
-                .global
-                .codex_key_history
-                .get(i)
-                .map(|e| e.key.clone())
-            {
-                self.config_mgr.data.global.codex_old_key = key;
-                let _ = self.config_mgr.save();
-                self.status = "已从历史填入 oldkey".into();
             }
         }
         if let Some(i) = fill_new {
@@ -1406,7 +1332,7 @@ impl LauncherApp {
             {
                 self.config_mgr.data.global.codex_new_key = key;
                 let _ = self.config_mgr.save();
-                self.status = "已从历史填入 newkey".into();
+                self.status = "已把记录填入「替换为 key」".into();
             }
         }
         if let Some(i) = delete_history {
@@ -1421,7 +1347,7 @@ impl LauncherApp {
                     self.codex_history_edit = None;
                 }
                 let _ = self.config_mgr.save();
-                self.status = format!("🗑 已删除历史 Key：{}", codex::mask_key(&removed.key));
+                self.status = format!("🗑 已删除记录：{}", codex::mask_key(&removed.key));
             }
         }
         if let Some(i) = start_source_edit {
@@ -1459,27 +1385,6 @@ impl LauncherApp {
             self.codex_history_edit = None;
         }
 
-        if do_swap {
-            let old_empty = self.config_mgr.data.global.codex_old_key.trim().is_empty();
-            let new_empty = self.config_mgr.data.global.codex_new_key.trim().is_empty();
-            if old_empty && new_empty {
-                self.status = "oldkey / newkey 都为空，无需互换".into();
-            } else {
-                std::mem::swap(
-                    &mut self.config_mgr.data.global.codex_old_key,
-                    &mut self.config_mgr.data.global.codex_new_key,
-                );
-                match self.config_mgr.save() {
-                    Ok(()) => {
-                        self.status =
-                            "✅ 仅互换了输入框（auth.json 未改）；要真正换 Key 请点「🚀 关闭 ChatGPT → 换 Key → 重启」"
-                                .into()
-                    }
-                    Err(e) => self.status = format!("❌ 互换后保存失败：{}", e),
-                }
-            }
-        }
-
         if do_save {
             match self.config_mgr.save() {
                 Ok(()) => {
@@ -1506,30 +1411,30 @@ impl LauncherApp {
             self.status = if !self.codex_current_key_err.is_empty() {
                 format!("读取失败：{}", self.codex_current_key_err)
             } else if reconciled {
-                "已读取 auth.json；上次互换状态未保存，已自动校正 oldkey/newkey".to_string()
+                "已读取 auth.json；上次对调状态未保存，已自动校正「当前 key / 替换为」".to_string()
             } else if filled_old {
-                "已读取 auth.json，并把当前 Key 填到 oldkey".to_string()
+                "已读取 auth.json，并把实际在用的 key 填到「当前 key」".to_string()
             } else {
-                "auth.json 当前 Key 与 oldkey 一致".to_string()
+                "auth.json 当前 Key 与「当前 key」一致".to_string()
             };
         }
 
         if do_switch {
-            // 执行前先和 auth.json 对一次，避免 oldkey/newkey 陈旧导致空转
+            // 执行前先和 auth.json 对一次，避免「当前 key / 替换为」陈旧导致空转
             self.codex_refresh_current();
             let corrected = self.codex_sync_key_slots();
             let old_key = self.config_mgr.data.global.codex_old_key.trim().to_string();
             let new_key = self.config_mgr.data.global.codex_new_key.trim().to_string();
             if old_key.is_empty() {
-                self.status = "❌ 请先填写 oldkey（或点「读取」）".into();
+                self.status = "❌ 请先填写「当前 key」（或点「读取」）".into();
             } else if new_key.is_empty() {
-                self.status = "❌ 请填写 newkey".into();
+                self.status = "❌ 请填写「替换为 key」".into();
             } else if old_key == new_key {
-                self.status = "❌ oldkey 与 newkey 相同".into();
+                self.status = "❌ 「当前 key」与「替换为 key」相同".into();
             } else {
                 self.codex_confirm = Some(CodexConfirm::Switch);
                 self.status = if corrected {
-                    "等待确认：auth.json 已是 newkey，已自动互换 oldkey/newkey，将切回 oldkey".into()
+                    "等待确认：auth.json 已是「替换为」的 key，已自动对调，将换回「当前 key」".into()
                 } else {
                     "等待确认：请检查 ChatGPT 是否正在思考中".into()
                 };
@@ -1542,12 +1447,12 @@ impl LauncherApp {
         }
     }
 
-    /// 添加一条历史 key（去重、最新在前、最多保留 50 条），返回是否新增
+    /// 添加一条 key 记录（去重、最新在前、最多保留 50 条），返回是否新增
     fn add_key_history(&mut self, key: &str, source: &str) -> bool {
         let key = key.trim().to_string();
         let source = source.trim().to_string();
         if key.is_empty() {
-            self.status = "❌ 要保存的 key 为空".into();
+            self.status = "❌ 要记录的 key 为空".into();
             return false;
         }
         if self
@@ -1558,7 +1463,7 @@ impl LauncherApp {
             .iter()
             .any(|e| e.key == key)
         {
-            self.status = "该 key 已在历史记录中".into();
+            self.status = "该 key 已在记录列表中".into();
             return false;
         }
         self.config_mgr
@@ -1569,7 +1474,7 @@ impl LauncherApp {
         self.config_mgr.data.global.codex_key_history.truncate(50);
         match self.config_mgr.save() {
             Ok(()) => {
-                self.status = "✅ 已保存到历史 Key".into();
+                self.status = "✅ 已加入 Key 记录列表".into();
                 true
             }
             Err(e) => {
@@ -1608,7 +1513,7 @@ impl LauncherApp {
                 ui.add_space(6.0);
                 let detail = match kind {
                     CodexConfirm::Switch => {
-                        "确认后将：关闭 ChatGPT → 备份并替换 auth.json → 互换 oldkey/newkey → 重新拉起 ChatGPT。"
+                        "确认后将：关闭 ChatGPT → 备份并替换 auth.json → 重新拉起 ChatGPT → 对调「当前 key / 替换为」。"
                             .to_string()
                     }
                     CodexConfirm::Restart => {
@@ -1684,8 +1589,8 @@ impl LauncherApp {
         }
     }
 
-    /// 用 auth.json 的当前 Key 校正 oldkey/newkey。
-    /// 场景：上一次互换已完成（auth.json 已是 newkey），但界面状态没来得及保存。
+    /// 用 auth.json 的当前 Key 校正「当前 key / 替换为」。
+    /// 场景：上一次对调已完成（auth.json 已是「替换为」的 key），但界面状态没来得及保存。
     fn codex_sync_key_slots(&mut self) -> bool {
         let current = self.codex_current_key.trim().to_string();
         if current.is_empty() {
@@ -1699,13 +1604,16 @@ impl LauncherApp {
         if changed {
             match self.config_mgr.save() {
                 Ok(()) => {
-                    self.codex_log
-                        .push("ℹ auth.json 已是 newkey，已自动互换 oldkey/newkey".to_string());
-                    self.status = "已按 auth.json 自动校正 oldkey / newkey".into();
+                    self.codex_log.push(
+                        "ℹ auth.json 已是「替换为」的 key，已自动对调「当前 key / 替换为」"
+                            .to_string(),
+                    );
+                    self.status = "已按 auth.json 自动校正「当前 key / 替换为」".into();
                 }
-                Err(e) => self
-                    .codex_log
-                    .push(format!("⚠ 校正 oldkey/newkey 后保存失败：{}", e)),
+                Err(e) => self.codex_log.push(format!(
+                    "⚠ 校正「当前 key / 替换为」后保存失败：{}",
+                    e
+                )),
             }
         }
         changed
@@ -1718,15 +1626,15 @@ impl LauncherApp {
         let old_key = self.config_mgr.data.global.codex_old_key.trim().to_string();
         let new_key = self.config_mgr.data.global.codex_new_key.trim().to_string();
         if old_key.is_empty() {
-            self.status = "❌ 请先填写 oldkey（或点「读取」）".into();
+            self.status = "❌ 请先填写「当前 key」（或点「读取」）".into();
             return;
         }
         if new_key.is_empty() {
-            self.status = "❌ 请填写 newkey".into();
+            self.status = "❌ 请填写「替换为 key」".into();
             return;
         }
         if old_key == new_key {
-            self.status = "❌ oldkey 与 newkey 相同".into();
+            self.status = "❌ 「当前 key」与「替换为 key」相同".into();
             return;
         }
 
@@ -1756,13 +1664,13 @@ impl LauncherApp {
                 let _ = tx.send(codex::Event::Log(msg));
             };
             let outcome = codex::run_switch(&req, &mut send);
-            // 互换结果直接落盘，不依赖窗口是否可见 / 是否还在轮询
+            // 对调结果直接落盘，不依赖窗口是否可见 / 是否还在轮询
             if outcome.success && outcome.key_changed {
                 if let Err(e) =
                     config::set_codex_key_slots(&config_path, &outcome.new_used, &outcome.old_used)
                 {
                     let _ = tx.send(codex::Event::Log(format!(
-                        "⚠ 后台保存 oldkey/newkey 失败：{}",
+                        "⚠ 后台保存「当前 key / 替换为」失败：{}",
                         e
                     )));
                 }
@@ -1770,7 +1678,7 @@ impl LauncherApp {
             let _ = tx.send(codex::Event::Done(outcome));
         });
 
-        self.status = "正在执行：关闭 ChatGPT → 替换 Key → 重启…".into();
+        self.status = "正在执行：关闭 ChatGPT → 替换 auth.json → 重启…".into();
         ctx.request_repaint();
     }
 
@@ -1808,12 +1716,12 @@ impl LauncherApp {
             self.codex_log = outcome.log;
             if outcome.success {
                 if outcome.key_changed {
-                    // 按实际使用过的 key 互换：oldkey = 刚写入的 key，newkey = 原来的 key
+                    // 按实际使用过的 key 对调：「当前 key」= 刚写入的，「替换为」= 原来的
                     self.config_mgr.data.global.codex_old_key = outcome.new_used;
                     self.config_mgr.data.global.codex_new_key = outcome.old_used;
                     if let Err(e) = self.config_mgr.save() {
                         self.codex_log
-                            .push(format!("⚠ 保存 oldkey/newkey 失败：{}", e));
+                            .push(format!("⚠ 保存「当前 key / 替换为」失败：{}", e));
                     }
                     self.codex_refresh_current();
                 }

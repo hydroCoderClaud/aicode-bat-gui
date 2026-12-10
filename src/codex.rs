@@ -14,11 +14,11 @@ pub enum Event {
 }
 
 pub struct Outcome {
-    /// 操作是否成功（换 Key：auth.json 已写成 newkey；仅重启：ChatGPT 已重新拉起）
+    /// 操作是否成功（换 Key：auth.json 已写成「替换为」的 key；仅重启：ChatGPT 已重新拉起）
     pub success: bool,
     /// ChatGPT 是否确认重新启动
     pub launch_ok: bool,
-    /// 本次是否修改了 auth.json（仅重启为 false，不互换 oldkey/newkey）
+    /// 本次是否修改了 auth.json（仅重启为 false，此时也不会对调两个 key）
     pub key_changed: bool,
     pub log: Vec<String>,
     pub old_used: String,
@@ -188,7 +188,7 @@ fn write_auth_json(path: &Path, value: &Value) -> Result<(), String> {
     }
 }
 
-/// 把 newkey 写进 auth.json：先备份，替换后回读校验
+/// 把「替换为」的 key 写进 auth.json：先备份，替换后回读校验
 fn apply_key_change(
     path: &Path,
     backup_dir: &Path,
@@ -201,12 +201,12 @@ fn apply_key_change(
         .ok_or_else(|| "auth.json 中没有找到 OPENAI_API_KEY".to_string())?;
 
     if current == new_key {
-        logger.step("auth.json 已经是 newkey，跳过写入");
+        logger.step("auth.json 已经是「替换为」的 key，跳过写入");
         return Ok(());
     }
     if current != old_key {
         logger.step(format!(
-            "⚠ auth.json 当前 key（{}）与 oldkey 不一致，将直接写入 newkey",
+            "⚠ auth.json 当前 key（{}）与「当前 key」不一致，将直接写入「替换为」的 key",
             mask_key(&current)
         ));
     }
@@ -217,7 +217,7 @@ fn apply_key_change(
     let replaced = replace_all_matches(&mut root, old_key, new_key);
     if replaced == 0 {
         if set_key_field(&mut root, new_key) {
-            logger.step("没有与 oldkey 完全相同的值，已直接替换 OPENAI_API_KEY 字段");
+            logger.step("没有与「当前 key」完全相同的值，已直接替换 OPENAI_API_KEY 字段");
         } else {
             return Err("auth.json 中没有可替换的 key 字段".to_string());
         }
@@ -229,7 +229,7 @@ fn apply_key_change(
     let path_str = path.to_string_lossy().to_string();
     let written = read_current_key(&path_str)?;
     if written != new_key {
-        return Err("写入后回读校验失败：文件中的 key 与 newkey 不一致".to_string());
+        return Err("写入后回读校验失败：文件中的 key 与「替换为」的 key 不一致".to_string());
     }
     logger.step("✅ auth.json 已写入并校验通过");
     Ok(())
@@ -366,15 +366,15 @@ pub fn run_switch(req: &Request, progress: &mut dyn FnMut(String)) -> Outcome {
     }
 
     if old_key.is_empty() {
-        logger.step("❌ oldkey 为空，请先填写或点「读取」");
+        logger.step("❌ 「当前 key」为空，请先填写或点「读取」");
         done!(false, false);
     }
     if new_key.is_empty() {
-        logger.step("❌ newkey 为空");
+        logger.step("❌ 「替换为 key」为空");
         done!(false, false);
     }
     if old_key == new_key {
-        logger.step("❌ oldkey 与 newkey 相同，无需替换");
+        logger.step("❌ 「当前 key」与「替换为 key」相同，无需替换");
         done!(false, false);
     }
     if !path.exists() {
@@ -423,7 +423,7 @@ pub fn run_switch(req: &Request, progress: &mut dyn FnMut(String)) -> Outcome {
     done!(true, launch_ok);
 }
 
-/// 只重启：关闭 ChatGPT 后重新拉起，不读取、不修改 auth.json，也不互换 key
+/// 只重启：关闭 ChatGPT 后重新拉起，不读取、不修改 auth.json，也不动两个 key 档位
 pub fn run_restart(
     process_name: &str,
     app_id: &str,
@@ -458,7 +458,7 @@ pub fn run_restart(
     }
 
     logger.step(format!("进程：{}，启动入口：{}", image, app));
-    logger.step("本次只重启，不修改 auth.json，也不互换 oldkey/newkey");
+    logger.step("本次只重启，不修改 auth.json，也不对调「当前 key / 替换为」");
 
     #[cfg(not(windows))]
     {

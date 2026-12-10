@@ -44,9 +44,9 @@ pub struct Global {
     pub backup_directory: String,  // 额外的备份目录，为空则只备份到程序目录下的 backup/
     // ── Codex 换 Key（第三个 tab）────────────────────────────────────────
     #[serde(default)]
-    pub codex_old_key: String,      // 当前 auth.json 中的 key，执行后与 newkey 互换
+    pub codex_old_key: String,      // 界面上的「当前 key」：auth.json 里正在使用的 key
     #[serde(default)]
-    pub codex_new_key: String,      // 待写入 auth.json 的 key
+    pub codex_new_key: String,      // 界面上的「替换为 key」：待写入 auth.json 的 key
     #[serde(default)]
     pub codex_auth_path: String,    // 为空 = %USERPROFILE%\.codex\auth.json
     #[serde(default)]
@@ -56,10 +56,10 @@ pub struct Global {
     #[serde(default)]
     pub codex_config_path: String,  // 为空 = %USERPROFILE%\.codex\config.toml
     #[serde(default, deserialize_with = "deserialize_key_history")]
-    pub codex_key_history: Vec<CodexKeyEntry>, // 历史 key（最新在前），仅保存在本机配置里
+    pub codex_key_history: Vec<CodexKeyEntry>, // Key 记录列表（最新在前），仅保存在本机配置里
 }
 
-/// 历史 Key 条目：key + 来源/备注
+/// Key 记录条目：key + 来源/备注
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CodexKeyEntry {
     pub key: String,
@@ -67,7 +67,7 @@ pub struct CodexKeyEntry {
     pub source: String,
 }
 
-/// 兼容旧配置：历史 key 曾经是纯字符串数组
+/// 兼容旧配置：Key 记录曾经是纯字符串数组
 fn deserialize_key_history<'de, D>(deserializer: D) -> Result<Vec<CodexKeyEntry>, D::Error>
 where
     D: Deserializer<'de>,
@@ -101,8 +101,8 @@ fn default_env_hints() -> String {
         .to_string()
 }
 
-/// auth.json 已经变成 newkey，说明上一次互换的界面状态没来得及落盘：
-/// 把 oldkey/newkey 互换回来，返回是否发生了调整。
+/// auth.json 已经变成「替换为」的 key，说明上一次对调的界面状态没来得及落盘：
+/// 把「当前 key / 替换为」对调回来，返回是否发生了调整。
 pub fn reconcile_codex_key_slots(old_key: &mut String, new_key: &mut String, current: &str) -> bool {
     let current = current.trim();
     if current.is_empty() {
@@ -118,7 +118,7 @@ pub fn reconcile_codex_key_slots(old_key: &mut String, new_key: &mut String, cur
     }
 }
 
-/// 后台线程用：把 oldkey/newkey 直接写成指定值。
+/// 后台线程用：把「当前 key / 替换为」直接写成指定值。
 /// 绝对赋值，重复执行结果一致，避免「换了 key 但界面状态没保存」。
 pub fn set_codex_key_slots(config_path: &str, old_key: &str, new_key: &str) -> Result<(), String> {
     let text = std::fs::read_to_string(config_path)
@@ -332,11 +332,11 @@ mod tests {
     fn reconciles_interrupted_key_swap() {
         let mut old = "sk-a".to_string();
         let mut new = "sk-b".to_string();
-        // auth.json 已经切到 newkey，说明上次互换的界面状态丢了
+        // auth.json 已经切到「替换为」的 key，说明上次对调的界面状态丢了
         assert!(reconcile_codex_key_slots(&mut old, &mut new, "sk-b"));
         assert_eq!(old, "sk-b");
         assert_eq!(new, "sk-a");
-        // 已经校正后不应再次互换
+        // 已经校正后不应再次对调
         assert!(!reconcile_codex_key_slots(&mut old, &mut new, "sk-b"));
         assert_eq!(old, "sk-b");
         assert_eq!(new, "sk-a");
