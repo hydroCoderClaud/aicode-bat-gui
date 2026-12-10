@@ -148,6 +148,14 @@ enum AppTab {
     CodexModel,
 }
 
+/// 「Codex 换模型」暂时下线。
+///
+/// 功能未完成且存在风险：以模板整文件覆盖 `~/.codex/config.toml` 会连带抹掉用户的
+/// `[projects.*]` 信任记录、MCP 等自定义配置；没有恢复备份的入口；DeepSeek 模板里的
+/// API Key 会被明文复制进 config.toml；进程按名字强杀也可能误伤。
+/// 代码与单测保留以便后续重做，修好并补齐回滚/合并逻辑后再改回 true。
+const ENABLE_CODEX_MODEL: bool = false;
+
 struct LauncherApp {
     active_tab:     AppTab,
     config_mgr:     config::ConfigManager,
@@ -2157,6 +2165,11 @@ impl eframe::App for LauncherApp {
         self.poll_codex_events(ctx);
         self.poll_codex_model_events(ctx);
 
+        // 「Codex 换模型」已下线：即使有残留状态也强制回到配置页
+        if !ENABLE_CODEX_MODEL && self.active_tab == AppTab::CodexModel {
+            self.active_tab = AppTab::ConfigManager;
+        }
+
         // ── 首帧初始化托盘图标 ─────────────────────────────────────────────
         #[cfg(windows)]
         if self.hwnd == 0 {
@@ -2271,7 +2284,9 @@ impl eframe::App for LauncherApp {
                 ui.selectable_value(&mut self.active_tab, AppTab::ConfigManager, "AICLI启动");
                 ui.selectable_value(&mut self.active_tab, AppTab::Keychain, "密码助手");
                 ui.selectable_value(&mut self.active_tab, AppTab::Codex, "Codex 换 Key");
-                ui.selectable_value(&mut self.active_tab, AppTab::CodexModel, "Codex 换模型");
+                if ENABLE_CODEX_MODEL {
+                    ui.selectable_value(&mut self.active_tab, AppTab::CodexModel, "Codex 换模型");
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(if self.dark_mode { "☀" } else { "🌙" }).clicked() {
                         self.dark_mode = !self.dark_mode;

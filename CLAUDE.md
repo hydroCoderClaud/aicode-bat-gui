@@ -42,7 +42,6 @@ cp target/release/aicode-bat-gui.exe exe/aicode-bat-gui.exe
 | `launcher.rs` | Windows 启动机制：写 `.bat` 到 `%TEMP%`，通过 `cmd /c` + `CREATE_NEW_CONSOLE` 启动 |
 | `api_test.rs` | 异步 HTTP 连接测试：Anthropic、OpenAI 兼容、Gemini、通用 API |
 | `codex.rs` | Codex 换 Key：关闭/拉起 ChatGPT 桌面版、读写 `~/.codex/auth.json` |
-| `codex_model.rs` | Codex 换模型：校验模板、备份、按模板覆盖 `~/.codex/config.toml` 并回读校验 |
 
 ### Config File (`launcher_config.json`)
 
@@ -67,4 +66,4 @@ Structure:
 - **Tool definitions are data-driven**: `tools` 与 `configs[].tool` 仅作历史数据保留，启动逻辑不再读取。
 - **Window icon**: 窗口标题栏、任务栏、托盘图标统一使用 `assets/app.ico`。
 - **Right-click menu**: 使用 Windows 注册表的经典 shell verb 方式实现，无需 COM DLL。
-- **Codex 换模型**: 模板 `config.gpt.toml` / `config.deepseek.toml` 随程序放在 exe 同级目录，运行时优先读 exe 目录、回退 `~/.codex/`；流程为「关闭 ChatGPT → 备份旧 config.toml 到 backup/ → 临时文件 + rename 覆盖 → 回读校验 → 重新拉起」。DeepSeek 模板的 key 为空或仍为占位符时拒绝执行。
+- **Codex 换模型（已下线）**: 该功能未完成且有风险——用模板整文件覆盖 `~/.codex/config.toml` 会连带抹掉用户的 `[projects.*]`、MCP 等自定义配置，没有恢复备份的入口，DeepSeek 的 key 会被明文复制进 config.toml。因此默认不显示入口：`main.rs` 里 `ENABLE_CODEX_MODEL = false` 且会强制切回配置页；代码与单测仍保留在 `src/codex_model.rs`，补齐合并写入 / 回滚 / 密钥处理后再改回 `true`。
