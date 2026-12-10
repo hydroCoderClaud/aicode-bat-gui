@@ -1831,8 +1831,8 @@ impl LauncherApp {
                 ui.heading("Codex 换模型");
                 ui.label(
                     egui::RichText::new(
-                        "关闭 ChatGPT 桌面版 → 用模板覆盖 ~/.codex/config.toml → 重新拉起 ChatGPT。\
-                         切换只改 config.toml，不修改 auth.json。",
+                        "备份 → 关闭 ChatGPT 桌面版 → 合并写入 ~/.codex/config.toml → 重新拉起 ChatGPT。\
+                         只改模型相关几项，其余配置与历史会话不动；不修改 auth.json。",
                     )
                     .size(13.0)
                     .weak(),
@@ -1913,7 +1913,7 @@ impl LauncherApp {
                                     .on_hover_text(info.path.display().to_string());
                                 }
                             } else {
-                                // GPT 不需要模板：切回时自动恢复切换前的模型名
+                                // ACC 不需要模板：切回时自动恢复切换前的模型名
                                 ui.label(
                                     egui::RichText::new("无需模板：自动恢复切换前的模型")
                                         .small()
@@ -1952,9 +1952,9 @@ impl LauncherApp {
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(
-                        "只合并写入 model / model_provider / model_catalog_json / [model_providers.deepseek]，\
-                         [projects.*]、[mcp_servers.*]、[plugins.*] 等其余配置与历史会话都不受影响。\
-                         GPT 模板不再参与写入，切回 GPT 会自动恢复切换前的模型。",
+                        "只合并写入 model / model_provider / model_catalog_json / [model_providers.deepseek] / \
+                         [desktop].enabled-reasoning-efforts，[projects.*]、[mcp_servers.*]、[plugins.*] 等其余配置原样保留。\
+                         ACC 侧不需要模板：它的 provider 段本来就在 config.toml 里，切回时只需恢复切换前的模型名。",
                     )
                     .size(12.0)
                     .weak(),

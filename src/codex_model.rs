@@ -27,7 +27,7 @@ impl ModelKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            ModelKind::Gpt => "GPT",
+            ModelKind::Gpt => "ACC",
             ModelKind::Deepseek => "DeepSeek",
         }
     }
@@ -39,7 +39,7 @@ impl ModelKind {
         }
     }
 
-    /// DeepSeek 需要模板提供 provider 片段；GPT 沿用切换前的 acc 配置，不需要模板。
+    /// DeepSeek 需要模板提供 provider 片段；ACC 的 provider 段本来就在 config.toml 里，不需要模板。
     pub fn needs_template(self) -> bool {
         self == ModelKind::Deepseek
     }
