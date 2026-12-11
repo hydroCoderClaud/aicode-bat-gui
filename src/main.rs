@@ -560,23 +560,29 @@ impl LauncherApp {
                         .id_salt("kc_tag_filter")
                         .default_open(false)
                         .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .selectable_label(self.kc_filter_tag.is_empty(), "全部")
-                                    .clicked()
-                                {
-                                    self.kc_filter_tag.clear();
-                                }
-                                for tag in &all_tags {
-                                    let selected = self.kc_filter_tag == *tag;
-                                    if ui.selectable_label(selected, tag).clicked() {
-                                        if selected {
-                                            self.kc_filter_tag.clear();
-                                        } else {
-                                            self.kc_filter_tag = tag.clone();
+                            // 标签做成紧凑小胶囊：行距与内边距都收紧
+                            ui.scope(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
+                                ui.spacing_mut().interact_size.y = 22.0;
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .selectable_label(self.kc_filter_tag.is_empty(), "全部")
+                                        .clicked()
+                                    {
+                                        self.kc_filter_tag.clear();
+                                    }
+                                    for tag in &all_tags {
+                                        let selected = self.kc_filter_tag == *tag;
+                                        if ui.selectable_label(selected, tag).clicked() {
+                                            if selected {
+                                                self.kc_filter_tag.clear();
+                                            } else {
+                                                self.kc_filter_tag = tag.clone();
+                                            }
                                         }
                                     }
-                                }
+                                });
                             });
                         });
                 }
