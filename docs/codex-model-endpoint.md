@@ -84,144 +84,27 @@ sendRequest("model/list", { modelProvider: getThreadModelProvider(thread), ... }
 - 在旧会话的选择器里换模型，**只改 `thread.model`（顺带改 `config.toml`），不改 `model_provider`** → 名字换、端点没换，仍然失败
 - 同 provider 内换模型不受影响
 
-### 6. 启动器切换时写了什么
+### 6. 启动器切换时写了哪些键
 
-| 键 | 切 DeepSeek | 切 ACC | 原因 |
-|---|---|---|---|
-| `model` | `deepseek-flash` | 切换前记录值（缺失则最近一次 ACC 快照，仍无则常量并告警） | 指定模型 |
-| `model_provider` | `deepseek` | `acc` | 指定端点 |
-| `model_catalog_json` | 写绝对路径指向 `models.json` | 移除 | DeepSeek 目录接口不兼容 |
-| `[model_providers.deepseek]` | 新增/覆盖 | 保留不删 | 供下次切换 |
-| `[desktop].enabled-reasoning-efforts` | 写入并**保留 `none`** | 移除 | 决定界面可选档位 |
-| `model_reasoning_effort` | 恢复该 provider 上次档位 | 恢复记录值；`none/off` 回落 `high` | 档位按 provider 记忆 |
+只写 5 处（`model` / `model_provider` / `model_catalog_json` / `[model_providers.deepseek]` / `[desktop].enabled-reasoning-efforts`），`[projects.*]`、MCP、plugins 等一律不动；具体取值与恢复规则见 [codex-switch.md](codex-switch.md) 第 3.2 节。
 
-始终不动：`[projects.*]`、`[mcp_servers.*]`、`[plugins.*]`、`[marketplaces.*]`、`notify`、`node_repl`、`[windows]`、`auth.json`、历史会话库。
-
-鉴权差异（容易踩）：ACC 用 `requires_openai_auth = true` → key 在 `auth.json`；DeepSeek 用 `experimental_bearer_token` → key 在 `config.toml`。所以「换 Key」页签只影响 ACC，改模板只影响 DeepSeek。
-
-### 7. 排障速查
+### 7. 排障速查（解析类）
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| 标签 `custom` | 该会话 `model` 不在“该会话 provider”的目录里 | 新开会话；或改 `threads.model`（需备份 DB） |
-| 档位数既不是 4 也不是 6（如 5） | 模型查不到，回落到 `gpt-5.6` 的档位 | 同上 |
-| 报 `supported API model names are …` | `model` 与 `model_provider` 不匹配 | 新开会话，或用启动器切一次对齐 |
-| 没有「无 / Off」 | `none` 不在 `models.json` 或不在 `[desktop]` 允许池 | 两处都补 `none` |
-| 切完看起来没变化 | 在看旧会话；旧会话按自己的 provider 走 | 看新会话 |
-| 切 DeepSeek 后只有 2 个模型 | `model_catalog_json` 指向 `models.json`，顶掉其他目录 | 设计如此（不合并目录） |
-| 网关拉取 429/timeout/decode | 目录接口不可用/格式不兼容 | 用旧缓存；DeepSeek 用本地目录 |
+| 标签 `custom` | 该会话的 `model` 不在它自己 provider 的目录里 | 新开会话 |
+| 档位数既不是 4 也不是 6（如 5） | 模型查不到，档位回落到兜底模型（`gpt-5.6`） | 同上 |
+| 报 `supported API model names are …` | `model` 与 `model_provider` 不匹配 | 新开会话，或用启动器切一次 |
+| 找不到 DeepSeek 模型列表 | 缺少 `model_catalog_json` 或 `models.json` | 用启动器重新切一次 |
+| 推理档位比预期少 | 允许池不足，或被模型声明的档位限制 | 切一次对应端点让模板补齐；或检查 `models.json` |
+| 没有「无 / Off」 | `none` 不在 `models.json` 或不在允许池 | 两处都补 `none` |
+| 切到 DeepSeek 后只有 2 个模型 | `model_catalog_json` 指向 `models.json`，顶掉其他目录 | 设计如此（不合并目录） |
+| 网关拉取 429 / timeout / decode | 目录接口不可用或格式不兼容 | 用旧缓存；DeepSeek 用本地目录 |
+
+> 操作类问题（换 Key 报错、切完没生效等）见 [codex-switch.md](codex-switch.md) 第 4 节。
 
 ### 8. 能不能热切换（不关 ChatGPT 就换端点）
 
-**结论：端点和模型目录可以热切换；模型、推理档位、档位值不行（需要整窗重启）。**
+**结论：只有端点和模型目录能热切换（改 config + 重启 app-server，1~2 秒生效）；模型、推理档位、档位值都不行**——它们由桌面版自己的内存状态决定，只有整窗重启才会重新读配置。客户端内存也没有可外部修改的入口（无 DevTools 端口、无设置 IPC、菜单被隐藏）。
 
-#### 8.1 app-server 是「临时模式」的 stdio 子进程
-
-- 进程树：`ChatGPT.exe` → node utility → `codex.exe … app-server`（stdio 传输）
-- `codex doctor`：`app-server not running (ephemeral mode)`
-- `codex app-server proxy --sock` 报错找不到
-  `C:\Users\<user>\.codex\app-server-control\app-server-control.sock`
-- app-server 支持 `--listen stdio://|unix://PATH|ws://IP:PORT`，但桌面版 spawn 时只给 stdio
-
-#### 8.2 杀掉 app-server，Electron 会自动重拉
-
-连续多次实测：`taskkill /F /PID <app-server>` 后 **1.0–1.9 秒**出现新 pid，
-UI 不关闭（10 个进程与主窗口都在），可继续使用。
-
-#### 8.3 热切换端点：可行
-
-外部改 `model_provider` + `model_catalog_json`（成对修改）→ 只重启 app-server → 新建会话：
-
-| 方向 | 结果 |
-|---|---|
-| acc → deepseek | 新会话 `provider=deepseek`、`model=deepseek-flash`，正常收发 |
-| deepseek → acc | 新会话 `provider=acc`，正常收发（模型是 UI 记住的 `gpt-6.2-sol`） |
-
-结论：**provider 与模型目录跟随 config，热重启即生效**。
-
-#### 8.4 热切换覆盖范围（逐项实测）
-
-| 配置项 | 热重启 app-server | 原因 |
-|---|---|---|
-| `model_provider` | ✅ 生效 | app-server 启动时读 config |
-| `model_catalog_json` | ✅ 生效 | 同上，模型列表立即变 |
-| `model` | ❌ | 桌面版在 `thread/start` 里显式带上自己的选择 |
-| `[desktop].enabled-reasoning-efforts` | ❌ | UI 启动时缓存，见 8.5 |
-| `model_reasoning_effort` | ❌ | UI 状态，启动时会**写回** config |
-
-单变量实验（8.5）是判定 `enabled-reasoning-efforts` 的关键。
-
-#### 8.5 单变量实验：允许池改小后热重启，档位不变
-
-- 基线：DeepSeek + 允许池 7 项（含 `none`），界面显示 **4 档**
-- 只把允许池改成 `["low","high"]`，其余不动 → 热重启 app-server（1.9s）
-- 界面仍是 **4 档**（未变）
-- 再把窗口整窗重启（配置不变）→ 变成 **2 档**
-
-结论：**允许池在 UI 启动时读取并缓存**，热重启 app-server 不会刷新它。
-
-#### 8.6 直接查询 app-server 的 `model/list`（方法见附录）
-
-用 stdio JSON-RPC 直接问 app-server（当前配置允许池只有 `low/high` 时）：
-
-```
-deepseek-flash  -> ['none', 'low', 'high', 'max']
-deepseek-v4-pro -> ['none', 'low', 'high', 'max']
-```
-
-**app-server 返回的是模型声明的全部档位，不受允许池过滤**——过滤发生在 UI 侧。
-这也解释了为什么档位列表会出现“模型声明 ∩ UI 缓存允许池”的结果。
-
-#### 8.7 危险状态：provider 与目录不一致会让 UI 进错误页
-
-在 `model_provider = "acc"` 状态下强加只含 DeepSeek 模型的 `model_catalog_json`，
-重启后 UI 显示 `ChatGPT hit a snag / We couldn't load your account`；还原并 `Retry` 后恢复。
-**切换时必须成对修改 provider 与 catalog**（启动器的合并写入正是这样）。
-
-#### 8.8 实践建议
-
-| 目标 | 做法 |
-|---|---|
-| 快速换端点（不关窗口） | 合并写入 provider + catalog → 杀掉 app-server → 等 1–2s 重拉 |
-| 指定模型、指定档位、改允许池 | **整窗重启**（关闭 ChatGPT → 写入 → 重新拉起） |
-| 旧会话跨 provider 续用 | 不支持，新开会话 |
-
-热切换后 UI 的模型是「该 provider 上次用的那个」，档位与档位值来自启动时缓存；
-若与预期不符，整窗重启即可完全对齐。
-
-#### 附录：直接查询 app-server（stdio JSON-RPC）
-
-```python
-import json, subprocess, time, threading, queue
-codex = r"...\codex.exe"
-p = subprocess.Popen([codex, "app-server", "--listen", "stdio://"],
-                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1)
-q = queue.Queue(); threading.Thread(target=lambda: [q.put(l) for l in p.stdout], daemon=True).start()
-send = lambda o: (p.stdin.write(json.dumps(o) + "\n"), p.stdin.flush())
-send({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"probe","version":"0"}}})
-time.sleep(1)
-send({"jsonrpc":"2.0","id":2,"method":"model/list",
-      "params":{"modelProvider":"deepseek","cursor":None,"includeHidden":True,"limit":100}})
-# 读响应：模型名 + supportedReasoningEfforts
-```
-
-#### 8.9 前端内存是否可改（2026-12-11 探测，结论：不可行）
-
-目标是只更新“推理档位”而不重启 UI。依次探测了渲染进程的三处可能位置：
-
-| 探测 | 方法 | 结果 |
-|---|---|---|
-| React fiber 全量 | `__codexRoot._internalRoot.current` 递归 1148 个节点，检查 `memoizedProps` / `memoizedState` 是否含 `enabled-reasoning-efforts`、`xhigh`、`persistent`、`enabledReasoningEfforts` | 0 命中 |
-| 从 DOM 回溯 hook 链 | 取 composer 模型 pill 的 `__reactFiber$`，向上 40 层组件、每层 80 个 hook，检查是否为档位数组 | 0 命中 |
-| React context | 60 个 context 的 `_currentValue` | 0 命中 |
-
-其他入口同样不可用：
-
-- `window.electronBridge` 只有通用 IPC（`sendMessageFromView`、文件拖拽、主题等），**没有设置接口**
-- asar 中不存在 `settings/update` 一类消息类型
-- 应用自带快捷键 `Ctrl+Shift+M`（`composer.openModelPicker`）确实能打开模型选择器，但列表里**只有模型、没有档位**
-
-因此允许池要么在主进程内存、要么在渲染进程的模块级闭包中，均需逆混淆，且随版本失效。
-**DOM 文本只是渲染结果，修改它不会改变状态。**
-
-结论：局部热更新不可行，整窗重启是唯一可靠路径（也是启动器当前实现）。
+实验过程、失败的探测和直接查询 app-server 的方法见 [research-hot-switch.md](research-hot-switch.md)。

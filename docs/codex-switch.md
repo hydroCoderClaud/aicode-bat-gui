@@ -184,6 +184,5 @@ Codex 把 provider 绑定在会话（thread）上：
 | 换 Key 后仍提示旧账号 | 拉起的进程没有真正读到新文件 | 确认 ChatGPT 已退出后再手动打开 |
 | 换模型后界面仍是旧模型 | 切换时 ChatGPT 没真正关闭 | 手动退出 ChatGPT 再打开 |
 | 换模型后需要"新开会话" | thread 绑定了 provider | 新开对话 |
-| 界面显示 `custom` | 该会话的模型不在当前目录 | 新开会话 |
-| 找不到 DeepSeek 模型列表 | 缺少 `model_catalog_json` 或 `models.json` | 用启动器重新切一次 |
-| 推理档位少了几档 | 允许池（`[desktop].enabled-reasoning-efforts`）不足 | 切一次 DeepSeek 让它按模板补齐 |
+
+> 解析类问题（`custom`、模型列表缺失、档位数异常）见 [codex-model-endpoint.md](codex-model-endpoint.md) 第 7 节。

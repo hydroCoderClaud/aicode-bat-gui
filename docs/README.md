@@ -6,3 +6,4 @@
 |---|---|---|
 | [codex-switch.md](codex-switch.md) | 换 Key 与换模型的完整流程：预检项、备份与回滚、成功后的对调、快照上限、还原边界、档位记忆、常见问题 | 想弄清一次切换到底动了哪些文件、失败后如何恢复 |
 | [codex-model-endpoint.md](codex-model-endpoint.md) | Codex 的模型列表来源、推理档位交集、界面解析与兜底链、会话与端点绑定、切换时写入的键、排障速查 | 界面显示 `custom`、模型列表缺失、档位数异常、旧会话报 `supported API model names are …` |
+| [research-hot-switch.md](research-hot-switch.md) | 热切换可行性的实验记录：app-server 重拉、端点热切实测、前端内存探测（fiber/hook/context）、直接查询 app-server 的方法 | 想确认某个方案是否试过、为什么放弃 |
