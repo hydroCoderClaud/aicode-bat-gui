@@ -28,14 +28,13 @@ pub fn db_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name("state_5.sqlite")
 }
 
-/// 列出 provider 或 model 与目标配置不一致的会话（排除已归档）。
+/// 列出全部未归档会话（供用户选择要随切换一起迁移的项）。
+///
+/// 不再按当前 config 过滤：迁移目标是**切换后**的端点，按当前端点过滤会把
+/// 真正需要迁移的会话（当前正好匹配旧端点）排除掉。
 ///
 /// 只读；应用运行时也可以安全调用。数据库不存在或没有 `threads` 表时返回空列表。
-pub fn list_mismatched(
-    config_path: &Path,
-    target_provider: &str,
-    target_model: &str,
-) -> Vec<ThreadEntry> {
+pub fn list_threads(config_path: &Path) -> Vec<ThreadEntry> {
     let db = db_path(config_path);
     let Ok(conn) = rusqlite::Connection::open_with_flags(
         &db,
@@ -54,15 +53,13 @@ pub fn list_mismatched(
                  FROM threads t
                  LEFT JOIN projects p ON p.id = t.project_id
                 WHERE t.archived = 0
-                  AND ((t.model_provider IS NULL OR LOWER(t.model_provider) <> LOWER(?1))
-                       OR COALESCE(t.model, '') <> ?2)
                 ORDER BY t.updated_at DESC
-                LIMIT 2000";
+                LIMIT 5000";
     let mut stmt = match conn.prepare(sql) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
-    let rows = stmt.query_map([target_provider, target_model], |r| {
+    let rows = stmt.query_map([], |r| {
         let project: String = {
             let name: String = r.get(2)?;
             let cwd: String = r.get(3)?;
@@ -217,15 +214,13 @@ mod tests {
     }
 
     #[test]
-    fn lists_only_mismatched_and_unarchived() {
+    fn lists_all_unarchived_threads() {
         let (dir, cfg) = temp_config();
         seed(&cfg);
-        let list = list_mismatched(&cfg, "deepseek", "deepseek-v4-pro");
-        assert_eq!(list.len(), 2, "应列出 provider 或 model 不一致的未归档会话");
-        assert_eq!(list[0].id, "b", "最近的同 provider/不同 model 会先列出");
-        assert_eq!(list[0].provider, "deepseek");
+        let list = list_threads(&cfg);
+        assert_eq!(list.len(), 2, "应列出全部未归档会话（不按当前端点过滤）");
+        assert_eq!(list[0].id, "b", "按更新时间倒序");
         assert_eq!(list[1].id, "a");
-        assert_eq!(list[1].provider, "acc");
         assert_eq!(list[1].project, "演示工程", "应带上所属工程名");
         let _ = std::fs::remove_dir_all(&dir);
     }

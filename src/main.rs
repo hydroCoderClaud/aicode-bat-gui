@@ -2064,13 +2064,13 @@ impl LauncherApp {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("旧会话迁移（可选）").strong());
                     ui.label(
-                        egui::RichText::new(format!("已选 {} / 可迁移 {}", selected.len(), total))
+                        egui::RichText::new(format!("已选 {} / 共 {} 条", selected.len(), total))
                             .small()
                             .weak(),
                     );
                 });
                 if candidates.is_empty() {
-                    ui.label(egui::RichText::new("没有与当前配置（provider + model）不一致的会话").small().weak());
+                    ui.label(egui::RichText::new("没有可迁移的会话").small().weak());
                 } else {
                     ui.label(
                         egui::RichText::new(
@@ -2358,13 +2358,8 @@ impl LauncherApp {
     fn refresh_codex_thread_candidates(&mut self) {
         let configured = self.config_mgr.data.global.codex_config_path.clone();
         let path = codex_model::resolve_config_path(&configured);
-        let provider = codex_model::current_provider(&path);
-        let model = codex_model::current_model(&configured).unwrap_or_default();
-        self.codex_thread_candidates = if provider.is_empty() || model.is_empty() {
-            Vec::new()
-        } else {
-            codex_threads::list_mismatched(&path, &provider, &model)
-        };
+        // 列出全部未归档会话：迁移目标是切换后的端点，不能按当前端点预筛。
+        self.codex_thread_candidates = codex_threads::list_threads(&path);
 
         // 勾选项里已经不存在的 id 清掉，避免计数虚高
         let alive: std::collections::HashSet<String> = self

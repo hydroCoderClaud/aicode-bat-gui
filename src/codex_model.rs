@@ -486,6 +486,7 @@ pub fn list_snapshots(root: &Path) -> Vec<Snapshot> {
 }
 
 /// 读取当前 config 的 `model_provider`（小写；读不到返回空串）
+#[allow(dead_code)]
 pub fn current_provider(config_path: &Path) -> String {
     std::fs::read_to_string(config_path)
         .ok()
