@@ -11,12 +11,14 @@ Windows 桌面 GUI 应用，用于管理和启动 Claude Code，并保存常用�
 - **右键菜单**：在 Windows 文件浏览器中右键快速启动
 - **数据备份**：一键备份配置和密码数据，支持打开备份目录
 - **密码管理**：安全存储 API 密钥和认证令牌
-- **Codex 换 Key**：一键关闭 ChatGPT 桌面版、把 `~/.codex/auth.json` 的 `OPENAI_API_KEY` 换成「替换为」的 key 并重启 ChatGPT；成功后「当前 key / 替换为」自动对调，再点一次即可换回；执行前会预检文件与备份目录，写入失败自动回滚，也可一键恢复最近的备份；也支持只重启不换 Key（仅 Windows）
-- **Codex 换模型**：在 GPT（`acc`）与 DeepSeek 之间一键切换；切换前把 `config.toml`/`models.json`/`auth.json`/`.codex-global-state.json` 备份到 `backup/codex_model/<时间戳>/`（含 sha256），**只合并写入** `model`、`model_provider`、`model_catalog_json`、`[model_providers.deepseek]`、`[desktop].enabled-reasoning-efforts` 五处，`[projects.*]`、MCP、plugins 等原样保留；写入用临时文件 + 原子改名，回读失败自动回滚；推理档位按 provider 记忆并恢复（DeepSeek 支持「无」= `none` 关闭思考）；页内可「还原到切换前配置」。注意：跨 provider 切换后需**新开会话**（provider 绑定在会话上）
+- **Codex 换 Key**：一键关闭 ChatGPT 桌面版、把 `~/.codex/auth.json` 的 `OPENAI_API_KEY` 换成「替换为」的 key 并重启 ChatGPT；「当前 key」是只读的，唯一来源是 `auth.json`（点「🔄 读取」同步）；关闭前先做预检（文件可解析、key 与当前值一致、目录可写），写入走临时文件 + 原子改名并回读校验，失败自动回滚；成功后「当前 key / 替换为」自动对调，再点一次即可换回；也可选一份历史备份还原，或只重启不换 Key（仅 Windows，且只影响 ACC 端点）
+- **Codex 换模型**：在 GPT（`acc`）与 DeepSeek 之间一键切换；切换前把 `config.toml`/`models.json`/`auth.json`/`.codex-global-state.json` 备份到 `backup/codex_model/<时间戳>/`（含 sha256），**只合并写入** `model`、`model_provider`、`model_catalog_json`、`[model_providers.deepseek]`、`[desktop].enabled-reasoning-efforts` 五处，`[projects.*]`、MCP、plugins 等原样保留；写入用临时文件 + 原子改名，回读失败自动回滚；目标配置与现状一致时**跳过关闭与重启**；推理档位按 provider 记忆（DeepSeek 默认 `low`，支持「无」= `none` 关闭思考）；页内可「还原到切换前配置」，还原只覆盖 `config.toml` 整个文件。注意：跨 provider 切换后需**新开会话**（provider 绑定在会话上）
 - **Key 记录列表**：保存多个 key，可增删、编辑来源/备注、一键填入「替换为 key」；记录只存在本机配置里，不会写入 `auth.json`
 
-> 遇到界面显示 `custom`、模型列表缺失、旧会话报错「supported API model names are …」、或推理档位数不对，请看
-> [docs/codex-model-endpoint.md](docs/codex-model-endpoint.md)（模型列表来源、档位交集、`custom` 兜底链、会话与端点关系）。
+> 换 Key / 换模型的完整行为（预检项、回滚、快照上限、还原边界）见
+> [docs/codex-switch.md](docs/codex-switch.md)。
+> 遇到界面显示 `custom`、模型列表缺失、旧会话报错「supported API model names are …」、或推理档位数不对，见
+> [docs/codex-model-endpoint.md](docs/codex-model-endpoint.md)。
 
 ## 技术栈
 

@@ -1,5 +1,8 @@
 # Codex 模型、推理档位与端点：完整解析
 
+> 换 Key / 换模型的**操作流程**（预检、备份、回滚、对调、还原边界）见 [codex-switch.md](codex-switch.md)；本文只讲模型列表、档位与端点的解析规则。
+
+
 > 面向排障的参考文档，由实测结论整理（端点请求、`state_5.sqlite`、`models_cache.json`、`app.asar`、`codex` 日志）。
 > 代码实现在 `src/codex_model.rs`；启动入口的开关是 `main.rs` 的 `ENABLE_CODEX_MODEL`。
 
