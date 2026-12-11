@@ -860,12 +860,12 @@ impl LauncherApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui_theme::page_header(
+                ui.add_space(ui_theme::SPACE_2);
+                ui_theme::hint(
                     ui,
-                    "Codex 换 Key",
                     "关闭 ChatGPT → 替换 auth.json 中的 OPENAI_API_KEY → 重新拉起；成功后「当前 key / 替换为」自动对调，再点一次即可换回。",
-                    |_ui| {},
                 );
+                ui.add_space(ui_theme::SPACE_4);
 
                 // ── 当前状态：只读，始终来自 auth.json ──
                 ui_theme::card(ui, |ui| {
@@ -1124,10 +1124,6 @@ impl LauncherApp {
                 });
 
                 ui.add_space(ui_theme::SPACE_4);
-                ui_theme::hint(
-                    ui,
-                    "「替换为 key」修改后会自动保存到 launcher_config.json（不会写入 auth.json）。",
-                );
 
                 let can_start = !self.codex_running
                     && !self.codex_model_running
@@ -1819,12 +1815,12 @@ impl LauncherApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui_theme::page_header(
+                ui.add_space(ui_theme::SPACE_2);
+                ui_theme::hint(
                     ui,
-                    "Codex 换模型",
                     "备份 → 关闭 ChatGPT → 合并写入 config.toml → 重新拉起；只改模型相关几项，其余配置与历史会话不动。",
-                    |_ui| {},
                 );
+                ui.add_space(ui_theme::SPACE_4);
 
                 ui_theme::card(ui, |ui| {
                 ui_theme::section_title(ui, "当前状态");
@@ -2735,13 +2731,13 @@ impl eframe::App for LauncherApp {
                         ui.selectable_value(
                             &mut self.active_tab,
                             AppTab::Codex,
-                            egui::RichText::new("换 Key").text_style(egui::TextStyle::Body),
+                            egui::RichText::new("Codex 换 Key").text_style(egui::TextStyle::Body),
                         );
                         if ENABLE_CODEX_MODEL {
                             ui.selectable_value(
                                 &mut self.active_tab,
                                 AppTab::CodexModel,
-                                egui::RichText::new("换模型").text_style(egui::TextStyle::Body),
+                                egui::RichText::new("Codex 换模型").text_style(egui::TextStyle::Body),
                             );
                         }
                     });
