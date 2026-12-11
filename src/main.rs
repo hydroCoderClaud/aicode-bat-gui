@@ -522,6 +522,7 @@ impl LauncherApp {
 
         egui::SidePanel::left("kc_sidebar")
             .width_range(170.0..=320.0)
+            .default_width(320.0)
             .show(ctx, |ui| {
                 ui.add_space(4.0);
 
