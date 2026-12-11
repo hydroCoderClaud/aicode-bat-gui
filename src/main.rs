@@ -2,6 +2,7 @@
 
 mod codex;
 mod codex_model;
+mod codex_threads;
 mod config;
 mod keychain;
 mod launcher;
@@ -211,6 +212,10 @@ struct LauncherApp {
     codex_model_snapshots:   Vec<codex_model::Snapshot>,
     /// 当前配置已处于哪个端点（用于禁用重复切换；None = 都不是）
     codex_model_active:      Option<codex_model::ModelKind>,
+    /// 与当前端点不一致、可随下次切换一并迁移的旧会话
+    codex_thread_candidates: Vec<codex_threads::ThreadEntry>,
+    /// 用户勾选要迁移的会话 id
+    codex_thread_selected:   std::collections::HashSet<String>,
 }
 
 #[derive(Clone, Default)]
@@ -314,6 +319,8 @@ impl LauncherApp {
             codex_model_templates:   Vec::new(),
             codex_model_snapshots:   Vec::new(),
             codex_model_active:      None,
+            codex_thread_candidates: Vec::new(),
+            codex_thread_selected:   std::collections::HashSet::new(),
         }
     }
 }
@@ -1500,6 +1507,7 @@ impl LauncherApp {
             .unwrap_or_default();
 
         let kind_for_ui = kind.clone();
+        let migrate_count = self.codex_thread_selected.len();
         egui::Window::new("请确认")
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .collapsible(false)
@@ -1543,9 +1551,16 @@ impl LauncherApp {
                         } else {
                             "ACC 不需要模板：恢复切换前的模型名与档位。".to_string()
                         };
+                        let migrate = if migrate_count > 0 {
+                            format!(
+                                "\n将同时迁移 {migrate_count} 条旧会话到该端点（会先备份 state_5.sqlite，只改模型与端点，不动档位）。"
+                            )
+                        } else {
+                            String::new()
+                        };
                         format!(
-                            "确认后将：备份 config.toml / models.json / auth.json / .codex-global-state.json → 关闭 ChatGPT（会中断正在生成的回复，历史会话不受影响）→ 合并写入模型配置（其余配置原样保留）→ 重新拉起 ChatGPT。\n{}",
-                            tail
+                            "确认后将：备份 config.toml / models.json / auth.json / .codex-global-state.json → 关闭 ChatGPT（会中断正在生成的回复，历史会话不受影响）→ 合并写入模型配置（其余配置原样保留）→ 重新拉起 ChatGPT。\n{}{}",
+                            tail, migrate
                         )
                     }
                     CodexConfirm::ModelRestore(stamp) => format!(
@@ -2000,6 +2015,81 @@ impl LauncherApp {
                     .weak(),
                 );
 
+                // ── 会话迁移（可选）───────────────────────────────────────
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("⇄ 旧会话迁移（可选）").strong());
+                    if self.codex_thread_selected.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("{} 条可迁移", self.codex_thread_candidates.len()))
+                                .small()
+                                .weak(),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "已选 {} / {} 条",
+                                self.codex_thread_selected.len(),
+                                self.codex_thread_candidates.len()
+                            ))
+                            .small()
+                            .strong(),
+                        );
+                    }
+                });
+                let candidates = self.codex_thread_candidates.clone();
+                if candidates.is_empty() {
+                    ui.label(
+                        egui::RichText::new("没有与当前端点不一致的会话").small().weak(),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(
+                            "勾选的会话会在下次切换时改成目标端点与模型；只改 model / model_provider，不动推理档位；写库前会备份 state_5.sqlite。",
+                        )
+                        .size(12.0)
+                        .weak(),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.small_button("全选").clicked() {
+                            for t in &candidates {
+                                self.codex_thread_selected.insert(t.id.clone());
+                            }
+                        }
+                        if ui.small_button("清空").clicked() {
+                            self.codex_thread_selected.clear();
+                        }
+                        if ui.small_button("刷新").clicked() {
+                            self.refresh_codex_thread_candidates();
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("codex_thread_candidates")
+                        .max_height(130.0)
+                        .show(ui, |ui| {
+                            for t in &candidates {
+                                let mut checked = self.codex_thread_selected.contains(&t.id);
+                                let title: String = if t.title.is_empty() {
+                                    t.id.chars().take(8).collect()
+                                } else {
+                                    t.title.chars().take(40).collect()
+                                };
+                                let label = format!("{}  ·  {} / {}", title, t.provider, t.model);
+                                if ui
+                                    .checkbox(&mut checked, egui::RichText::new(label).small())
+                                    .changed()
+                                {
+                                    if checked {
+                                        self.codex_thread_selected.insert(t.id.clone());
+                                    } else {
+                                        self.codex_thread_selected.remove(&t.id);
+                                    }
+                                }
+                            }
+                        });
+                }
+
                 // ── 还原到某次切换前的配置 ──────────────────────────────────
                 ui.add_space(6.0);
                 ui.separator();
@@ -2146,11 +2236,32 @@ impl LauncherApp {
         self.refresh_codex_model_snapshots();
     }
 
+    /// 重新扫描「与当前端点不一致」的旧会话，供用户勾选随下次切换一起迁移
+    fn refresh_codex_thread_candidates(&mut self) {
+        let configured = self.config_mgr.data.global.codex_config_path.clone();
+        let path = codex_model::resolve_config_path(&configured);
+        let provider = codex_model::current_provider(&path);
+        self.codex_thread_candidates = if provider.is_empty() {
+            Vec::new()
+        } else {
+            codex_threads::list_mismatched(&path, &provider)
+        };
+
+        // 勾选项里已经不存在的 id 清掉，避免计数虚高
+        let alive: std::collections::HashSet<String> = self
+            .codex_thread_candidates
+            .iter()
+            .map(|t| t.id.clone())
+            .collect();
+        self.codex_thread_selected.retain(|id| alive.contains(id));
+    }
+
     /// 重新读取切换前快照列表（只在进入页签、点刷新、操作完成后调用）
     fn refresh_codex_model_snapshots(&mut self) {
         let root = codex_model::snapshot_root(&self.codex_backup_dir());
         self.codex_model_snapshots = codex_model::list_snapshots(&root);
         self.refresh_codex_model_active();
+        self.refresh_codex_thread_candidates();
     }
 
     /// 判断当前配置已处于哪个端点，供卡片禁用「重复切换」
@@ -2191,6 +2302,7 @@ impl LauncherApp {
         self.codex_model_log.clear();
         self.codex_model_log
             .push(format!("开始切换到 {} 模型…", kind.label()));
+        let migrate_ids: Vec<String> = self.codex_thread_selected.iter().cloned().collect();
 
         std::thread::spawn(move || {
             let mut send = |msg: String| {
@@ -2202,6 +2314,7 @@ impl LauncherApp {
                 &process_name,
                 &app_id,
                 &backup_dir,
+                &migrate_ids,
                 &mut send,
             );
             let _ = tx.send(codex_model::Event::Done(outcome));

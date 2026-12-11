@@ -485,6 +485,16 @@ pub fn list_snapshots(root: &Path) -> Vec<Snapshot> {
     items
 }
 
+/// 读取当前 config 的 `model_provider`（小写；读不到返回空串）
+pub fn current_provider(config_path: &Path) -> String {
+    std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|t| {
+            find_top_level_value(&t, "model_provider").map(|s| s.trim().to_ascii_lowercase())
+        })
+        .unwrap_or_default()
+}
+
 /// 快照列表里一侧的展示文案：「ACC · grok-4.7 · 高」
 /// provider/模型/档位缺哪个就跳过哪个，全缺时返回空串。
 pub fn snapshot_side_label(provider: &str, model: &str, effort: &str) -> String {
@@ -1331,6 +1341,8 @@ pub fn run_switch(
     process_name: &str,
     app_id: &str,
     backup_dir: &Path,
+    // 需要一并迁移到目标端点的会话 id（可为空）
+    migrate_ids: &[String],
     progress: &mut dyn FnMut(String),
 ) -> Outcome {
     let mut logger = Logger::new(progress);
@@ -1549,6 +1561,38 @@ pub fn run_switch(
         logger.step(format!("❌ {}", e));
         logger.step("配置未改动；可稍后重试");
         done!(false, false, merged.model, Some(snapshot));
+    }
+
+    // 5.5) 迁移选中的旧会话：先备份数据库，再整体更新。
+    // 放在「关闭之后、写配置之前」：此时数据库没有写入者，备份一致；
+    // 迁移失败可以干净地中止（config 还没动）。
+    if !migrate_ids.is_empty() {
+        let db_backup = snapshot.join("state_5.sqlite");
+        if let Err(e) = crate::codex_threads::backup_db(&target, &db_backup) {
+            logger.step(format!("❌ 备份会话数据库失败：{e}"));
+            logger.step("已中止：config 未改动，正在重新拉起 ChatGPT…");
+            let launch_ok = relaunch(&app, &image, &mut logger);
+            done!(false, launch_ok, merged.model, Some(snapshot));
+        }
+        logger.step(format!("已备份会话数据库 → {}", db_backup.display()));
+        match crate::codex_threads::migrate(
+            &target,
+            &merged.provider,
+            &merged.model,
+            migrate_ids,
+        ) {
+            Ok(n) if n > 0 => logger.step(format!(
+                "✅ 已迁移 {n} 条会话到 {} / {}",
+                merged.provider, merged.model
+            )),
+            Ok(_) => logger.step("⚠ 选中的会话没有匹配到任何记录（可能已被删除）"),
+            Err(e) => {
+                logger.step(format!("❌ 迁移会话失败：{e}"));
+                logger.step("已中止：config 未改动，正在重新拉起 ChatGPT…");
+                let launch_ok = relaunch(&app, &image, &mut logger);
+                done!(false, launch_ok, merged.model, Some(snapshot));
+            }
+        }
     }
 
     let original = std::fs::read(&target).ok();
@@ -2886,6 +2930,7 @@ base_url = "https://aicode.cat"
             "FakeCodexModel.exe",
             exe.to_str().unwrap(),
             &dir.join("backup"),
+            &[],
             &mut |m| lines.push(m),
         );
         assert!(outcome.success, "执行失败：{:?}", outcome.log);
