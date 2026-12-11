@@ -247,9 +247,7 @@ pub fn page_header(
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.label(
-                egui::RichText::new(title)
-                    .text_style(TextStyle::Name("Title".into()))
-                    .strong(),
+                egui::RichText::new(title).text_style(TextStyle::Heading).strong(),
             );
             if !description.is_empty() {
                 ui.label(
@@ -272,16 +270,18 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
         .stroke(Stroke::new(1.0, p.border))
         .rounding(Rounding::same(RADIUS_CARD))
         .inner_margin(egui::Margin::same(SPACE_4))
-        .show(ui, add)
+        .show(ui, |ui| {
+            // 卡片默认撑满可用宽度，避免按内容收缩导致宽度参差
+            ui.set_min_width(ui.available_width());
+            add(ui)
+        })
         .inner
 }
 
 /// 卡片内的小标题
 pub fn section_title(ui: &mut egui::Ui, text: &str) {
     ui.label(
-        egui::RichText::new(text)
-            .text_style(TextStyle::Name("Subtitle".into()))
-            .strong(),
+        egui::RichText::new(text).size(16.0).strong(),
     );
     ui.add_space(SPACE_2);
 }

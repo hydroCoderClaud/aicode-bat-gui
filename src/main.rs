@@ -860,21 +860,18 @@ impl LauncherApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading("Codex 换 Key");
-                ui.label(
-                    egui::RichText::new(
-                        "关闭 ChatGPT 桌面版 → 把 ~/.codex/auth.json 里的 OPENAI_API_KEY \
-                         改成「替换为」的 key → 重新拉起 ChatGPT。成功后「当前 key」和「替换为」\
-                         自动对调，再点一次即可换回。",
-                    )
-                    .size(13.0)
-                    .weak(),
+                ui_theme::page_header(
+                    ui,
+                    "Codex 换 Key",
+                    "关闭 ChatGPT → 替换 auth.json 中的 OPENAI_API_KEY → 重新拉起；成功后「当前 key / 替换为」自动对调，再点一次即可换回。",
+                    |_ui| {},
                 );
-                ui.add_space(8.0);
 
                 // ── 当前状态：只读，始终来自 auth.json ──
+                ui_theme::card(ui, |ui| {
+                ui_theme::section_title(ui, "当前 Key");
                 ui.horizontal(|ui| {
-                    ui.label("auth.json 当前 Key：");
+                    ui.label("当前值：");
                     if !self.codex_current_key.is_empty() {
                         let key = self.codex_current_key.clone();
                         let shown = if self.codex_keys_visible {
@@ -925,11 +922,12 @@ impl LauncherApp {
                     .small()
                     .weak(),
                 );
-
-                ui.add_space(6.0);
-                ui.separator();
+                });
+                ui.add_space(ui_theme::SPACE_4);
 
                 // ── key 配置 ──
+                ui_theme::card(ui, |ui| {
+                ui_theme::section_title(ui, "替换为");
                 ui.add_enabled_ui(!self.codex_running, |ui| {
                     egui::Grid::new("codex_keys")
                         .num_columns(2)
@@ -1132,36 +1130,22 @@ impl LauncherApp {
                             );
                         });
                 });
+                });
 
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("key 修改后会自动保存，也可以点下方「💾 保存配置」立即保存。")
-                        .size(12.0)
-                        .weak(),
-                );
-                ui.label(
-                    egui::RichText::new(
-                        "执行顺序：关闭 ChatGPT → 备份并替换 auth.json → 重新拉起 ChatGPT → \
-                         自动对调「当前 key / 替换为」",
-                    )
-                    .size(12.0)
-                    .weak(),
-                );
-                ui.label(
-                    egui::RichText::new(
-                        "ChatGPT 完全退出后才会写入 auth.json，点完立刻看文件可能还没变。",
-                    )
-                    .size(12.0)
-                    .weak(),
+                ui.add_space(ui_theme::SPACE_4);
+                ui_theme::hint(
+                    ui,
+                    "key 修改后会自动保存；上方记录列表只存本机，不会写入 auth.json。",
                 );
 
-                ui.add_space(6.0);
                 let can_start = !self.codex_running
                     && !self.codex_model_running
                     && self.codex_confirm.is_none();
                 // 读不到当前 key（文件损坏/缺字段/无权限）时不允许执行，避免白关一次 ChatGPT
                 let can_switch =
                     can_start && self.codex_current_key_err.is_empty() && !self.codex_current_key.is_empty();
+                ui_theme::card(ui, |ui| {
+                ui_theme::section_title(ui, "操作");
                 ui.horizontal(|ui| {
                     if ui
                         .button("💾 保存配置")
@@ -1199,25 +1183,19 @@ impl LauncherApp {
                         ui.label("执行中…");
                     }
                 });
-                ui.label(
-                    egui::RichText::new(
-                        "「仅重启」只关闭并重新拉起 ChatGPT，不读取、不修改 auth.json，也不动「当前 key / 替换为」。",
-                    )
-                    .size(12.0)
-                    .weak(),
+                ui_theme::hint(
+                    ui,
+                    "「仅重启」只关闭并拉起 ChatGPT，不改任何文件；「替换 auth.json」会先备份、写入并回读校验。",
                 );
-                ui.label(
-                    egui::RichText::new(
-                        "「替换 auth.json」会先备份原文件，再写入「替换为」的 key 并回读校验；只有这一步会真正改 key。",
-                    )
-                    .size(12.0)
-                    .weak(),
-                );
+                });
+                ui.add_space(ui_theme::SPACE_4);
 
-                // 备份恢复：放在主操作区，避免埋进高级设置里找不到
-                ui.add_space(6.0);
+                // 备份恢复
                 let backup_dir = self.codex_backup_dir();
                 let backups = codex::list_backups(&backup_dir);
+                egui::CollapsingHeader::new(format!("备份与还原（{} 个备份）", backups.len()))
+                    .default_open(false)
+                    .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let restore_btn = egui::Button::new("↩ 恢复最近的备份");
                     let restore_tip = if backups.is_empty() {
@@ -1241,25 +1219,27 @@ impl LauncherApp {
                             .weak(),
                     );
                 });
-
-                ui.add_space(6.0);
-                ui.separator();
-                ui.label(egui::RichText::new("执行日志").strong());
-                egui::ScrollArea::vertical()
-                    .max_height(220.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        if self.codex_log.is_empty() {
-                            ui.label(egui::RichText::new("（尚未执行）").weak());
-                        }
-                        for line in &self.codex_log {
-                            ui.label(egui::RichText::new(line).monospace().small());
-                        }
                     });
 
-                ui.add_space(6.0);
-                ui.separator();
-                ui.collapsing("⚙ 高级设置", |ui| {
+                egui::CollapsingHeader::new("执行日志")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                if self.codex_log.is_empty() {
+                                    ui.label(egui::RichText::new("（尚未执行）").weak());
+                                }
+                                for line in &self.codex_log {
+                                    ui.label(egui::RichText::new(line).monospace().small());
+                                }
+                            });
+                    });
+
+                egui::CollapsingHeader::new("高级设置")
+                    .default_open(false)
+                    .show(ui, |ui| {
                     egui::Grid::new("codex_advanced")
                         .num_columns(2)
                         .spacing([8.0, 6.0])
@@ -1309,7 +1289,7 @@ impl LauncherApp {
                             .size(12.0)
                             .weak(),
                     );
-                });
+                    });
             });
         });
 
@@ -1848,19 +1828,17 @@ impl LauncherApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading("Codex 换模型");
-                ui.label(
-                    egui::RichText::new(
-                        "备份 → 关闭 ChatGPT 桌面版 → 合并写入 ~/.codex/config.toml → 重新拉起 ChatGPT。\
-                         只改模型相关几项，其余配置与历史会话不动；不修改 auth.json。",
-                    )
-                    .size(13.0)
-                    .weak(),
+                ui_theme::page_header(
+                    ui,
+                    "Codex 换模型",
+                    "备份 → 关闭 ChatGPT → 合并写入 config.toml → 重新拉起；只改模型相关几项，其余配置与历史会话不动。",
+                    |_ui| {},
                 );
-                ui.add_space(8.0);
 
+                ui_theme::card(ui, |ui| {
+                ui_theme::section_title(ui, "当前状态");
                 ui.horizontal(|ui| {
-                    ui.label("当前生效模型：");
+                    ui.label("生效模型：");
                     if !self.codex_model_current.is_empty() {
                         ui.label(
                             egui::RichText::new(self.codex_model_current.as_str())
@@ -1895,9 +1873,8 @@ impl LauncherApp {
                     .small()
                     .weak(),
                 );
-
-                ui.add_space(10.0);
-                ui.separator();
+                });
+                ui.add_space(ui_theme::SPACE_4);
 
                 let can_start = !self.codex_running
                     && !self.codex_model_running
@@ -1908,8 +1885,7 @@ impl LauncherApp {
                         let Some(column) = columns.get_mut(index) else {
                             continue;
                         };
-                        column.group(|ui| {
-                            ui.set_min_width(260.0);
+                        ui_theme::card(column, |ui| {
                             ui.heading(info.kind.label());
                             if info.kind.needs_template() {
                                 if info.model.is_empty() {
@@ -1985,28 +1961,14 @@ impl LauncherApp {
                     }
                 });
 
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(
-                        "只合并写入 model / model_provider / model_catalog_json / [model_providers.deepseek] / \
-                         [desktop].enabled-reasoning-efforts，[projects.*]、[mcp_servers.*]、[plugins.*] 等其余配置原样保留。\
-                         ACC 侧不需要模板：它的 provider 段本来就在 config.toml 里，切回时只需恢复切换前的模型名。",
-                    )
-                    .size(12.0)
-                    .weak(),
-                );
-                ui.label(
-                    egui::RichText::new(format!(
-                        "每次切换前会把 config.toml、models.json、auth.json 一起备份到 {}",
-                        codex_model::snapshot_root(&self.codex_backup_dir()).display()
-                    ))
-                    .size(12.0)
-                    .weak(),
+                ui_theme::hint(
+                    ui,
+                    "只写入 model / model_provider / model_catalog_json / [model_providers.deepseek] / [desktop].enabled-reasoning-efforts，其余配置原样保留；切换前自动备份 4 个文件。",
                 );
 
                 // ── 会话迁移（可选）───────────────────────────────────────
-                ui.add_space(6.0);
-                ui.separator();
+                ui.add_space(ui_theme::SPACE_4);
+                ui_theme::card(ui, |ui| {
                 let candidates = self.codex_thread_candidates.clone();
                 let providers: Vec<String> = candidates
                     .iter()
@@ -2208,11 +2170,16 @@ impl LauncherApp {
                 if refresh_now || target_changed {
                     self.refresh_codex_thread_candidates();
                 }
+                });
+                ui.add_space(ui_theme::SPACE_4);
 
                 // ── 还原到某次切换前的配置 ──────────────────────────────────
-                ui.add_space(6.0);
-                ui.separator();
-                ui.label(egui::RichText::new("↩ 还原到切换前的配置").strong());
+                egui::CollapsingHeader::new(format!(
+                    "还原到切换前的配置（{} 份）",
+                    self.codex_model_snapshots.len()
+                ))
+                .default_open(false)
+                .show(ui, |ui| {
                 let snapshots = self.codex_model_snapshots.clone();
                 if snapshots.is_empty() {
                     ui.label(egui::RichText::new("（还没有备份）").small().weak());
@@ -2264,11 +2231,12 @@ impl LauncherApp {
                             }
                         });
                 }
+                    });
 
-                ui.add_space(6.0);
-                ui.separator();
+                egui::CollapsingHeader::new("执行日志")
+                    .default_open(false)
+                    .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("执行日志").strong());
                     if self.codex_model_running {
                         ui.add(egui::Spinner::new());
                         ui.label("执行中…");
@@ -2285,10 +2253,11 @@ impl LauncherApp {
                             ui.label(egui::RichText::new(line).monospace().small());
                         }
                     });
+                    });
 
-                ui.add_space(6.0);
-                ui.separator();
-                ui.collapsing("⚙ 高级设置", |ui| {
+                egui::CollapsingHeader::new("高级设置")
+                    .default_open(false)
+                    .show(ui, |ui| {
                     egui::Grid::new("codex_model_advanced")
                         .num_columns(2)
                         .spacing([8.0, 6.0])
@@ -2756,7 +2725,7 @@ impl eframe::App for LauncherApp {
                     ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new("CLI 启动管理器")
-                            .text_style(egui::TextStyle::Name("Title".into()))
+                            .text_style(egui::TextStyle::Heading)
                             .strong(),
                     );
                     ui.add_space(24.0);
