@@ -1211,7 +1211,75 @@ impl LauncherApp {
                 });
                     });
 
+                egui::CollapsingHeader::new("执行日志")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                if self.codex_log.is_empty() {
+                                    ui.label(egui::RichText::new("（尚未执行）").weak());
+                                }
+                                for line in &self.codex_log {
+                                    ui.label(egui::RichText::new(line).monospace().small());
+                                }
+                            });
+                    });
 
+                egui::CollapsingHeader::new("高级设置")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                    egui::Grid::new("codex_advanced")
+                        .num_columns(2)
+                        .spacing([8.0, 6.0])
+                        .min_col_width(60.0)
+                        .show(ui, |ui| {
+                            ui.label("auth.json:");
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.config_mgr.data.global.codex_auth_path,
+                                )
+                                .hint_text("留空 = 用户目录\\.codex\\auth.json")
+                                .desired_width(f32::INFINITY),
+                            );
+                            if resp.changed() {
+                                let _ = self.config_mgr.save();
+                            }
+                            ui.end_row();
+
+                            ui.label("进程名:");
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.config_mgr.data.global.codex_process_name,
+                                )
+                                .hint_text("留空 = ChatGPT.exe")
+                                .desired_width(f32::INFINITY),
+                            );
+                            if resp.changed() {
+                                let _ = self.config_mgr.save();
+                            }
+                            ui.end_row();
+
+                            ui.label("启动入口:");
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.config_mgr.data.global.codex_app_id,
+                                )
+                                .hint_text("留空 = OpenAI.Codex_2p2nqsd0c76g0!App")
+                                .desired_width(f32::INFINITY),
+                            );
+                            if resp.changed() {
+                                let _ = self.config_mgr.save();
+                            }
+                            ui.end_row();
+                        });
+                    ui.label(
+                        egui::RichText::new("启动入口可填 MSIX 的 AppID，或 ChatGPT.exe 的完整路径")
+                            .size(12.0)
+                            .weak(),
+                    );
+                    });
             });
         });
 
@@ -1957,7 +2025,7 @@ impl LauncherApp {
 
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
-                        egui::vec2((avail_w * 0.64).max(420.0), 0.0),
+                        egui::vec2((avail_w * 0.64).max(420.0), 460.0),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui_theme::card(ui, |ui| {
@@ -2150,7 +2218,7 @@ impl LauncherApp {
                     ui.add_space(ui_theme::SPACE_4);
 
                     ui.allocate_ui_with_layout(
-                        egui::vec2((avail_w * 0.32).max(300.0), 0.0),
+                        egui::vec2((avail_w * 0.32).max(300.0), 460.0),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui_theme::card(ui, |ui| {
@@ -2245,75 +2313,56 @@ impl LauncherApp {
                                         });
                                 }
                             });
-                egui::CollapsingHeader::new("执行日志")
-                    .default_open(false)
-                    .show(ui, |ui| {
+        egui::CollapsingHeader::new("执行日志")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if self.codex_model_running {
+                                ui.add(egui::Spinner::new());
+                                ui.label("执行中…");
+                            }
+                        });
                         egui::ScrollArea::vertical()
                             .max_height(220.0)
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
-                                if self.codex_log.is_empty() {
+                                if self.codex_model_log.is_empty() {
                                     ui.label(egui::RichText::new("（尚未执行）").weak());
                                 }
-                                for line in &self.codex_log {
+                                for line in &self.codex_model_log {
                                     ui.label(egui::RichText::new(line).monospace().small());
                                 }
                             });
-                    });
+                            });
 
-                egui::CollapsingHeader::new("高级设置")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                    egui::Grid::new("codex_advanced")
-                        .num_columns(2)
-                        .spacing([8.0, 6.0])
-                        .min_col_width(60.0)
-                        .show(ui, |ui| {
-                            ui.label("auth.json:");
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut self.config_mgr.data.global.codex_auth_path,
+                        egui::CollapsingHeader::new("高级设置")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                            egui::Grid::new("codex_model_advanced")
+                                .num_columns(2)
+                                .spacing([8.0, 6.0])
+                                .min_col_width(80.0)
+                                .show(ui, |ui| {
+                                    ui.label("config.toml:");
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.config_mgr.data.global.codex_config_path,
+                                        )
+                                        .hint_text("留空 = 用户目录\\.codex\\config.toml")
+                                        .desired_width(f32::INFINITY),
+                                    );
+                                    if resp.changed() {
+                                        let _ = self.config_mgr.save();
+                                    }
+                                    ui.end_row();
+                                });
+                            ui.label(
+                                egui::RichText::new(
+                                    "进程名和启动入口沿用「Codex 换 Key」tab 里的高级设置。",
                                 )
-                                .hint_text("留空 = 用户目录\\.codex\\auth.json")
-                                .desired_width(f32::INFINITY),
+                                .size(12.0)
+                                .weak(),
                             );
-                            if resp.changed() {
-                                let _ = self.config_mgr.save();
-                            }
-                            ui.end_row();
-
-                            ui.label("进程名:");
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut self.config_mgr.data.global.codex_process_name,
-                                )
-                                .hint_text("留空 = ChatGPT.exe")
-                                .desired_width(f32::INFINITY),
-                            );
-                            if resp.changed() {
-                                let _ = self.config_mgr.save();
-                            }
-                            ui.end_row();
-
-                            ui.label("启动入口:");
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut self.config_mgr.data.global.codex_app_id,
-                                )
-                                .hint_text("留空 = OpenAI.Codex_2p2nqsd0c76g0!App")
-                                .desired_width(f32::INFINITY),
-                            );
-                            if resp.changed() {
-                                let _ = self.config_mgr.save();
-                            }
-                            ui.end_row();
-                        });
-                    ui.label(
-                        egui::RichText::new("启动入口可填 MSIX 的 AppID，或 ChatGPT.exe 的完整路径")
-                            .size(12.0)
-                            .weak(),
-                    );
-                    });
                         },
                     );
                 });
@@ -2328,56 +2377,7 @@ impl LauncherApp {
                     self.refresh_codex_thread_candidates();
                 }
 
-                egui::CollapsingHeader::new("执行日志")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if self.codex_model_running {
-                        ui.add(egui::Spinner::new());
-                        ui.label("执行中…");
-                    }
-                });
-                egui::ScrollArea::vertical()
-                    .max_height(220.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        if self.codex_model_log.is_empty() {
-                            ui.label(egui::RichText::new("（尚未执行）").weak());
-                        }
-                        for line in &self.codex_model_log {
-                            ui.label(egui::RichText::new(line).monospace().small());
-                        }
-                    });
-                    });
-
-                egui::CollapsingHeader::new("高级设置")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                    egui::Grid::new("codex_model_advanced")
-                        .num_columns(2)
-                        .spacing([8.0, 6.0])
-                        .min_col_width(80.0)
-                        .show(ui, |ui| {
-                            ui.label("config.toml:");
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut self.config_mgr.data.global.codex_config_path,
-                                )
-                                .hint_text("留空 = 用户目录\\.codex\\config.toml")
-                                .desired_width(f32::INFINITY),
-                            );
-                            if resp.changed() {
-                                let _ = self.config_mgr.save();
-                            }
-                            ui.end_row();
-                        });
-                    ui.label(
-                        egui::RichText::new(
-                            "进程名和启动入口沿用「Codex 换 Key」tab 里的高级设置。",
-                        )
-                        .size(12.0)
-                        .weak(),
-                    );
+                
                 });
             });
         });
