@@ -659,7 +659,10 @@ pub(crate) fn latest_process_start(image: &str) -> Option<std::time::SystemTime>
 
 /// 列出 `codex.exe … app-server …` 的 pid。
 /// 只按镜像名会误伤用户自己开的 CLI，所以用命令行过滤。
+///
+/// 目前只在手动测试里使用，保留作为排障工具。
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn app_server_pids() -> Vec<u32> {
     let script = "Get-CimInstance Win32_Process -Filter \"Name='codex.exe'\" \
                   | Where-Object { $_.CommandLine -match 'app-server' } \
@@ -676,7 +679,10 @@ pub(crate) fn app_server_pids() -> Vec<u32> {
 ///
 /// 返回 `(旧 pid 列表, 新 pid, 耗时)`；超时未重拉则返回错误（此时 UI 很可能已经不可用，
 /// 调用方应提示用户手动重启 ChatGPT）。
+///
+/// 目前只在手动测试里使用，保留作为排障工具。
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn restart_app_server(
     logger: &mut Logger,
 ) -> Result<(Vec<u32>, u32, Duration), String> {
@@ -714,6 +720,7 @@ pub(crate) fn restart_app_server(
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 fn join_pids(pids: &[u32]) -> String {
     pids.iter()
         .map(|p| p.to_string())

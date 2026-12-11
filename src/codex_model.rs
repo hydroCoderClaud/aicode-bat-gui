@@ -97,6 +97,11 @@ const GPT_FALLBACK_MODEL: &str = "gpt-6.1-sol";
 const GPT_FALLBACK_PROVIDER: &str = "acc";
 /// GPT 的默认推理档（切回 GPT 且原值不可用时使用）
 const GPT_FALLBACK_EFFORT: &str = "high";
+/// DeepSeek 的默认推理档（切过去且没有可恢复的历史档位时使用）。
+/// 不用 `max`：从 ACC 带过来的 `max` 会被 DeepSeek 接受，看起来像"默认就是 max"。
+const DEEPSEEK_FALLBACK_EFFORT: &str = "low";
+/// DeepSeek 官方支持的档位；历史值不在此列时按默认档处理
+const DEEPSEEK_EFFORTS: [&str; 4] = ["none", "low", "high", "max"];
 /// 备份保留份数
 const MAX_SNAPSHOTS: usize = 20;
 /// [desktop] 下的推理档位白名单键（TOML 裸键允许连字符）
@@ -687,12 +692,15 @@ fn merge_model(
                 set_desktop_key(&mut doc, DESKTOP_EFFORTS_KEY, toml_edit::value(arr))?;
             }
 
-            // 恢复该 provider 上次使用的档位（例如 none），没有则保留当前值
-            if let Some(target) = remembered.and_then(|r| r.target_effort.clone()) {
-                if !target.trim().is_empty() {
-                    set_str(&mut doc, "model_reasoning_effort", &target);
-                }
-            }
+            // 恢复该 provider 上次使用的档位（例如 none）。
+            // 没有历史值、或历史值不是 DeepSeek 支持的档位时，回落到 low——
+            // 不能沿用当前值：从 ACC 带过来的 max/high 会让用户误以为默认档就是它。
+            let effort = remembered
+                .and_then(|r| r.target_effort.as_deref())
+                .map(str::trim)
+                .filter(|e| DEEPSEEK_EFFORTS.contains(e))
+                .unwrap_or(DEEPSEEK_FALLBACK_EFFORT);
+            set_str(&mut doc, "model_reasoning_effort", effort);
 
             (
                 DEEPSEEK_MODEL.to_string(),
@@ -1891,7 +1899,10 @@ experimental_bearer_token = "sk-test"
                 provider: to_ds.prev_provider.clone(),
                 catalog: to_ds.prev_catalog.clone(),
                 desktop_efforts: to_ds.prev_desktop_efforts.clone(),
-                effort: None,
+                // 真实流程里 meta.json 会记录切换前的档位；切到 DeepSeek 会把档位改成
+                // 它自己的默认值（low），所以切回时必须靠这份记录还原，否则会被当成
+                // 「用户原本就是 low」。
+                effort: Some("high".into()),
                 target_effort: None,
             }),
             Some(cat().as_path()),
@@ -1941,6 +1952,79 @@ experimental_bearer_token = "sk-test"
         assert!(back.text.contains("[projects.'c:\\workspace\\demo']"));
         assert!(back.text.contains("[mcp_servers.gitnexus]"));
         assert!(back.text.contains("[windows]"));
+    }
+
+    #[test]
+    fn deepseek_defaults_effort_to_low() {
+        let cat = cat();
+        let acc_with_max = "model_provider = \"acc\"\n\
+                            model = \"gpt-6.2-sol\"\n\
+                            model_reasoning_effort = \"max\"\n\n\
+                            [model_providers.acc]\n\
+                            base_url = \"https://aicode.cat\"\n";
+
+        // 没有历史档位：不能沿用 ACC 的 max，应回落 low
+        let merged = merge_model(
+            acc_with_max,
+            Some(DEEPSEEK_TEMPLATE),
+            ModelKind::Deepseek,
+            None,
+            Some(cat.as_path()),
+        )
+        .unwrap();
+        let doc = merged.text.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(
+            doc.get("model_reasoning_effort").and_then(|v| v.as_str()),
+            Some("low"),
+            "切到 DeepSeek 时默认档位应为 low：\n{}",
+            merged.text
+        );
+
+        // 有历史档位（none）：仍然恢复历史值
+        let remembered = Remembered {
+            model: "gpt-6.2-sol".into(),
+            provider: "acc".into(),
+            catalog: None,
+            desktop_efforts: None,
+            effort: Some("max".into()),
+            target_effort: Some("none".into()),
+        };
+        let merged = merge_model(
+            acc_with_max,
+            Some(DEEPSEEK_TEMPLATE),
+            ModelKind::Deepseek,
+            Some(&remembered),
+            Some(cat.as_path()),
+        )
+        .unwrap();
+        let doc = merged.text.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(
+            doc.get("model_reasoning_effort").and_then(|v| v.as_str()),
+            Some("none")
+        );
+
+        // 历史值不在 DeepSeek 支持列表里（medium）→ 也回落 low
+        let remembered = Remembered {
+            model: "gpt-6.2-sol".into(),
+            provider: "acc".into(),
+            catalog: None,
+            desktop_efforts: None,
+            effort: None,
+            target_effort: Some("medium".into()),
+        };
+        let merged = merge_model(
+            acc_with_max,
+            Some(DEEPSEEK_TEMPLATE),
+            ModelKind::Deepseek,
+            Some(&remembered),
+            Some(cat.as_path()),
+        )
+        .unwrap();
+        let doc = merged.text.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(
+            doc.get("model_reasoning_effort").and_then(|v| v.as_str()),
+            Some("low")
+        );
     }
 
     #[test]
