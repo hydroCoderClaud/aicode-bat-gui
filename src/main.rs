@@ -3050,20 +3050,26 @@ impl eframe::App for LauncherApp {
             let search_lower = self.config_search.to_lowercase();
 
             egui::ScrollArea::vertical().show(ui, |ui| {
-                for cfg in &configs {
-                    // 过滤：搜索框为空或匹配名称/描述
-                    if !search_lower.is_empty() {
-                        let name_match = cfg.name.to_lowercase().contains(&search_lower);
-                        let desc_match = cfg.description.to_lowercase().contains(&search_lower);
-                        if !name_match && !desc_match {
-                            continue;
+                // 列表行做紧凑：行距 2、行高 24、内边距 8x2
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().interact_size.y = 24.0;
+                    ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
+                    for cfg in &configs {
+                        // 过滤：搜索框为空或匹配名称/描述
+                        if !search_lower.is_empty() {
+                            let name_match = cfg.name.to_lowercase().contains(&search_lower);
+                            let desc_match = cfg.description.to_lowercase().contains(&search_lower);
+                            if !name_match && !desc_match {
+                                continue;
+                            }
                         }
-                    }
 
-                    let resp = ui.selectable_label(*sel == cfg.id, &cfg.name);
-                    if resp.clicked()        { select_id = Some(cfg.id.clone()); }
-                    if resp.double_clicked() { launch_id = Some(cfg.id.clone()); }
-                }
+                        let resp = ui.selectable_label(*sel == cfg.id, &cfg.name);
+                        if resp.clicked()        { select_id = Some(cfg.id.clone()); }
+                        if resp.double_clicked() { launch_id = Some(cfg.id.clone()); }
+                    }
+                });
             });
         });
 
