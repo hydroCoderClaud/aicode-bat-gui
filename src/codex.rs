@@ -362,6 +362,24 @@ fn restore_from_backup(
 
 // ── 进程控制（Windows）──────────────────────────────────────────────────────
 
+/// 以「无控制台窗口」方式启动子进程。
+/// 本程序是 GUI 子系统（`windows_subsystem = "windows"`），调用 taskkill / tasklist /
+/// powershell 等控制台程序时，默认会为每个子进程弹出一个 CMD 黑框——关闭 ChatGPT 时
+/// 会连续闪很多个窗口。加 CREATE_NO_WINDOW 后完全隐藏。
+#[cfg(windows)]
+trait HideConsole {
+    fn hide_console(&mut self) -> &mut Self;
+}
+
+#[cfg(windows)]
+impl HideConsole for Command {
+    fn hide_console(&mut self) -> &mut Self {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        self.creation_flags(CREATE_NO_WINDOW)
+    }
+}
+
 // Win32 进程快照：判断「进程是否存在」只需要毫秒级，不能用 PowerShell。
 #[cfg(windows)]
 mod win_proc {
@@ -427,6 +445,7 @@ pub(crate) fn process_running(image: &str) -> bool {
     // 兜底：快照不可用时才走 tasklist（仍不启 PowerShell）
     match Command::new("tasklist")
         .args(["/FI", &format!("IMAGENAME eq {}", image), "/FO", "CSV", "/NH"])
+        .hide_console()
         .output()
     {
         Ok(out) => String::from_utf8_lossy(&out.stdout)
@@ -465,6 +484,7 @@ pub(crate) fn process_pids(image: &str) -> Result<Vec<(u32, Option<std::time::Sy
     let filter = format!("IMAGENAME eq {}", image);
     let out = Command::new("tasklist")
         .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+        .hide_console()
         .output()
         .map_err(|e| format!("执行 tasklist 失败：{}", e))?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -572,7 +592,10 @@ pub(crate) fn stop_process(image: &str, logger: &mut Logger) -> Result<(), Strin
 
     logger.step(format!("正在关闭 {} 及其子进程…", image));
     // 先温和关闭（WM_CLOSE），让程序自己收尾
-    let _ = Command::new("taskkill").args(["/IM", image, "/T"]).output();
+    let _ = Command::new("taskkill")
+        .args(["/IM", image, "/T"])
+        .hide_console()
+        .output();
     if wait_gone_stable(image, Duration::from_secs(6), Duration::from_millis(600)) {
         logger.step("✅ ChatGPT 已退出");
         return Ok(());
@@ -581,6 +604,7 @@ pub(crate) fn stop_process(image: &str, logger: &mut Logger) -> Result<(), Strin
     logger.step("温和关闭超时，改为强制结束…");
     let out = Command::new("taskkill")
         .args(["/F", "/T", "/IM", image])
+        .hide_console()
         .output()
         .map_err(|e| format!("执行 taskkill 失败：{}", e))?;
 
@@ -613,6 +637,7 @@ fn run_powershell(script: &str) -> Option<String> {
     let out = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&path)
+        .hide_console()
         .output()
         .ok();
     let _ = std::fs::remove_file(&path);
@@ -641,6 +666,7 @@ fn wait_gone_stable(image: &str, total: Duration, stable: Duration) -> bool {
             // 发现又被拉起来了：再杀一次
             let _ = Command::new("taskkill")
                 .args(["/F", "/T", "/IM", image])
+                .hide_console()
                 .output();
             std::thread::sleep(Duration::from_millis(250));
             continue;
