@@ -33,7 +33,7 @@ cp target/release/aicode-bat-gui.exe exe/aicode-bat-gui.exe
 
 ## 文档约定
 
-- **本文件（AGENTS.md / CLAUDE.md）只放约定与索引**：面向开发者的简短规则、目录职责、关键设计决策。
+- **本文件（AGENTS.md）只放约定与索引**：面向开发者的简短规则、目录职责、关键设计决策。
   单条约 1–3 句，超过就抽成独立文档，不要在这里堆长文。
 - **技术细节放 `docs/<主题>.md`**：排障手册、协议/格式分析、外部行为实测结论等。
   在对应条目里用相对链接指向它，例如 `[docs/codex-model-endpoint.md](docs/codex-model-endpoint.md)`。
