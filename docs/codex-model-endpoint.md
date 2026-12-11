@@ -110,75 +110,94 @@ sendRequest("model/list", { modelProvider: getThreadModelProvider(thread), ... }
 
 ### 8. 能不能热切换（不关 ChatGPT 就换端点）
 
-**结论：热切换不可行。** 8.1–8.4 均为 2026-12-11 的实测结果。
+**结论：端点和模型目录可以热切换；模型、推理档位、档位值不行（需要整窗重启）。**
 
 #### 8.1 app-server 是「临时模式」的 stdio 子进程
 
 - 进程树：`ChatGPT.exe` → node utility → `codex.exe … app-server`（stdio 传输）
 - `codex doctor`：`app-server not running (ephemeral mode)`
-- 因此 `codex app-server proxy --sock` 报错：
-  `failed to connect to C:\Users\<user>\.codex\app-server-control\app-server-control.sock`（该文件不存在）
-- app-server 本身支持 `--listen stdio://|unix://PATH|ws://IP:PORT`，但桌面版 spawn 时只给 stdio，外部拿不到 RPC 通道
+- `codex app-server proxy --sock` 报错找不到
+  `C:\Users\<user>\.codex\app-server-control\app-server-control.sock`
+- app-server 支持 `--listen stdio://|unix://PATH|ws://IP:PORT`，但桌面版 spawn 时只给 stdio
 
 #### 8.2 杀掉 app-server，Electron 会自动重拉
 
-- 实测：`taskkill /F /PID <app-server>` 后 **约 1.8 秒**出现新 pid
-- UI 未关闭（进程数与主窗口都在），可继续使用
-- 但这只解决「进程重启」，不解决「配置由谁说了算」
+连续多次实测：`taskkill /F /PID <app-server>` 后 **1.0–1.9 秒**出现新 pid，
+UI 不关闭（10 个进程与主窗口都在），可继续使用。
 
-#### 8.3 外部改配置 + 重启 app-server：模型仍按界面走（干净复测）
+#### 8.3 热切换端点：可行
 
-复测条件：改完配置后**只重启 app-server**，用户全程不触碰模型选择器。
+外部改 `model_provider` + `model_catalog_json`（成对修改）→ 只重启 app-server → 新建会话：
 
-- 14:17:26 外部把 `config.toml` 的 `model` 改成 `gpt-6.2-astra`
-- 14:17:26 杀掉 app-server，Electron 1.8s 后拉起新 pid；配置未被改写
-- 14:20:42 用户新建会话发送，**未触碰选择器**
-- 日志：`model=grok-4.7`，新会话 `threads.model=grok-4.7`
-- `config.toml` 仍是 `gpt-6.2-astra`（mtime 未变，说明这轮没有回写）
+| 方向 | 结果 |
+|---|---|
+| acc → deepseek | 新会话 `provider=deepseek`、`model=deepseek-flash`，正常收发 |
+| deepseek → acc | 新会话 `provider=acc`，正常收发（模型是 UI 记住的 `gpt-6.2-sol`） |
 
-结论：**app-server 确实重读了配置，但桌面版在 `thread/start` 里显式带上了自己的模型**，
-所以 `config.toml` 只是「客户端不指定时的默认值」，对 UI 创建的会话无效。
+结论：**provider 与模型目录跟随 config，热重启即生效**。
 
-代码层证据（`app.asar`）：
+#### 8.4 热切换覆盖范围（逐项实测）
 
-```js
-// thread/start 的校验：请求里可以直接带 model
-if (!check(t.model ?? t.config?.model, ...)) return t;
-
-// 每次改设置都显式下发
-updateThreadSettingsForNextTurn(threadId, { effort, model })
-sendRequest("thread/settings/update", { threadId, ...t })
-```
-
-provider 的解析优先级同样是「请求参数优先」：
-
-```js
-["request", e.modelProvider],
-["restored_thread", thread.modelProvider],
-["request_config", e.config?.model_provider],
-["effective_config", config?.model_provider],
-].find(([, v]) => v != null) ?? ["default", "openai"]
-```
-
-因此**模型与端点都由 UI 内存决定**；这份内存是在 UI 启动时初始化、之后由用户操作更新的，
-不会因为外部改文件或重启 app-server 而变化。
-
-#### 8.4 制造「不一致的目录指针」会让 UI 进错误页
-
-- 在 `model_provider = "acc"` 状态下外部加入 `model_catalog_json` 指向只含 DeepSeek 模型的 `models.json`
-- 重启 app-server 后 UI 显示 `ChatGPT hit a snag / We couldn't load your account`
-- 还原配置并重启 app-server 后，点 `Retry` 即恢复
-- 说明：**目录与 provider 不一致属于危险状态**，切换时必须成对修改（启动器的合并写入正是这么做的）
-
-#### 8.5 结论与替代方案
-
-| 方案 | 可行性 | 说明 |
+| 配置项 | 热重启 app-server | 原因 |
 |---|---|---|
-| 外部改文件 + 重启 app-server | ❌ | app-server 会重读，但 UI 在 `thread/start` 里显式覆盖 model/provider |
-| 通过 app-server RPC（`config/batchWrite`） | ❌ | 需要控制套接字，ephemeral 模式不提供 |
-| 让桌面版连接外部 app-server（`--listen ws://` + remote host） | 🔬 未验证 | 需摸清 host 注册与认证，收益仅为省一次窗口重启 |
-| **整窗重启（当前做法）** | ✅ | 目前唯一确定可靠的路径 |
+| `model_provider` | ✅ 生效 | app-server 启动时读 config |
+| `model_catalog_json` | ✅ 生效 | 同上，模型列表立即变 |
+| `model` | ❌ | 桌面版在 `thread/start` 里显式带上自己的选择 |
+| `[desktop].enabled-reasoning-efforts` | ❌ | UI 启动时缓存，见 8.5 |
+| `model_reasoning_effort` | ❌ | UI 状态，启动时会**写回** config |
 
-**实践建议**：切换端点/模型只能走「关闭 ChatGPT → 合并写入 → 重新拉起」，
-因为 UI 的模型与 provider 是启动时初始化到内存的，外部改文件不影响它；
-同时不要制造 provider 与 catalog 不一致的中间状态（8.4 已证会进错误页）。
+单变量实验（8.5）是判定 `enabled-reasoning-efforts` 的关键。
+
+#### 8.5 单变量实验：允许池改小后热重启，档位不变
+
+- 基线：DeepSeek + 允许池 7 项（含 `none`），界面显示 **4 档**
+- 只把允许池改成 `["low","high"]`，其余不动 → 热重启 app-server（1.9s）
+- 界面仍是 **4 档**（未变）
+- 再把窗口整窗重启（配置不变）→ 变成 **2 档**
+
+结论：**允许池在 UI 启动时读取并缓存**，热重启 app-server 不会刷新它。
+
+#### 8.6 直接查询 app-server 的 `model/list`（方法见附录）
+
+用 stdio JSON-RPC 直接问 app-server（当前配置允许池只有 `low/high` 时）：
+
+```
+deepseek-flash  -> ['none', 'low', 'high', 'max']
+deepseek-v4-pro -> ['none', 'low', 'high', 'max']
+```
+
+**app-server 返回的是模型声明的全部档位，不受允许池过滤**——过滤发生在 UI 侧。
+这也解释了为什么档位列表会出现“模型声明 ∩ UI 缓存允许池”的结果。
+
+#### 8.7 危险状态：provider 与目录不一致会让 UI 进错误页
+
+在 `model_provider = "acc"` 状态下强加只含 DeepSeek 模型的 `model_catalog_json`，
+重启后 UI 显示 `ChatGPT hit a snag / We couldn't load your account`；还原并 `Retry` 后恢复。
+**切换时必须成对修改 provider 与 catalog**（启动器的合并写入正是这样）。
+
+#### 8.8 实践建议
+
+| 目标 | 做法 |
+|---|---|
+| 快速换端点（不关窗口） | 合并写入 provider + catalog → 杀掉 app-server → 等 1–2s 重拉 |
+| 指定模型、指定档位、改允许池 | **整窗重启**（关闭 ChatGPT → 写入 → 重新拉起） |
+| 旧会话跨 provider 续用 | 不支持，新开会话 |
+
+热切换后 UI 的模型是「该 provider 上次用的那个」，档位与档位值来自启动时缓存；
+若与预期不符，整窗重启即可完全对齐。
+
+#### 附录：直接查询 app-server（stdio JSON-RPC）
+
+```python
+import json, subprocess, time, threading, queue
+codex = r"...\codex.exe"
+p = subprocess.Popen([codex, "app-server", "--listen", "stdio://"],
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1)
+q = queue.Queue(); threading.Thread(target=lambda: [q.put(l) for l in p.stdout], daemon=True).start()
+send = lambda o: (p.stdin.write(json.dumps(o) + "\n"), p.stdin.flush())
+send({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"probe","version":"0"}}})
+time.sleep(1)
+send({"jsonrpc":"2.0","id":2,"method":"model/list",
+      "params":{"modelProvider":"deepseek","cursor":None,"includeHidden":True,"limit":100}})
+# 读响应：模型名 + supportedReasoningEfforts
+```
