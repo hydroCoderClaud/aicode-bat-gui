@@ -2157,8 +2157,9 @@ impl LauncherApp {
                         .id_salt("codex_thread_candidates")
                         .max_height(150.0)
                         .show(ui, |ui| {
+                            let row_w = ui.available_width();
                             for t in &visible {
-                                let mut checked = selected.contains(&t.id);
+                                let checked = selected.contains(&t.id);
                                 let project: String = if t.project.is_empty() {
                                     "（无工程）".to_string()
                                 } else {
@@ -2169,18 +2170,23 @@ impl LauncherApp {
                                 } else {
                                     t.title.chars().take(36).collect()
                                 };
+                                let mark = if checked { "\u{2611}" } else { "\u{2610}" };
                                 let label = format!(
-                                    "{} · {}  ·  {} / {}",
-                                    project, title, t.provider, t.model
+                                    "{}  {} \u{00b7} {}  \u{00b7}  {} / {}",
+                                    mark, project, title, t.provider, t.model
                                 );
-                                if ui
-                                    .checkbox(&mut checked, egui::RichText::new(label).small())
-                                    .changed()
-                                {
+                                let resp = ui.add_sized(
+                                    [row_w, 24.0],
+                                    egui::SelectableLabel::new(
+                                        checked,
+                                        egui::RichText::new(label).small(),
+                                    ),
+                                );
+                                if resp.clicked() {
                                     if checked {
-                                        selected.insert(t.id.clone());
-                                    } else {
                                         selected.remove(&t.id);
+                                    } else {
+                                        selected.insert(t.id.clone());
                                     }
                                 }
                             }
