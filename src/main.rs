@@ -2062,7 +2062,7 @@ impl LauncherApp {
                     matched.iter().take(limit).cloned().collect();
 
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("⇄ 旧会话迁移（可选）").strong());
+                    ui.label(egui::RichText::new("旧会话迁移（可选）").strong());
                     ui.label(
                         egui::RichText::new(format!("已选 {} / 可迁移 {}", selected.len(), total))
                             .small()
@@ -2157,38 +2157,45 @@ impl LauncherApp {
                         .id_salt("codex_thread_candidates")
                         .max_height(150.0)
                         .show(ui, |ui| {
-                            let row_w = ui.available_width();
                             for t in &visible {
-                                let checked = selected.contains(&t.id);
-                                let project: String = if t.project.is_empty() {
-                                    "（无工程）".to_string()
-                                } else {
-                                    t.project.chars().take(16).collect()
-                                };
-                                let title: String = if t.title.is_empty() {
-                                    t.id.chars().take(8).collect()
-                                } else {
-                                    t.title.chars().take(36).collect()
-                                };
-                                let mark = if checked { "\u{2611}" } else { "\u{2610}" };
-                                let label = format!(
-                                    "{}  {} \u{00b7} {}  \u{00b7}  {} / {}",
-                                    mark, project, title, t.provider, t.model
-                                );
-                                let resp = ui.add_sized(
-                                    [row_w, 24.0],
-                                    egui::SelectableLabel::new(
-                                        checked,
-                                        egui::RichText::new(label).small(),
-                                    ),
-                                );
-                                if resp.clicked() {
-                                    if checked {
-                                        selected.remove(&t.id);
-                                    } else {
-                                        selected.insert(t.id.clone());
+                                ui.horizontal(|ui| {
+                                    let mut checked = selected.contains(&t.id);
+                                    if ui.checkbox(&mut checked, "").changed() {
+                                        if checked {
+                                            selected.insert(t.id.clone());
+                                        } else {
+                                            selected.remove(&t.id);
+                                        }
                                     }
-                                }
+                                    let project: String = if t.project.is_empty() {
+                                        "（无工程）".to_string()
+                                    } else {
+                                        t.project.chars().take(16).collect()
+                                    };
+                                    let title: String = if t.title.is_empty() {
+                                        t.id.chars().take(8).collect()
+                                    } else {
+                                        t.title.chars().take(40).collect()
+                                    };
+                                    let text = format!(
+                                        "{}  \u{00b7}  {}  \u{00b7}  {} / {}",
+                                        project, title, t.provider, t.model
+                                    );
+                                    let resp = ui.add(
+                                        egui::Label::new(egui::RichText::new(text).small())
+                                            .sense(egui::Sense::click()),
+                                    );
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if resp.clicked() {
+                                        if selected.contains(&t.id) {
+                                            selected.remove(&t.id);
+                                        } else {
+                                            selected.insert(t.id.clone());
+                                        }
+                                    }
+                                });
                             }
                         });
                 }
