@@ -2031,7 +2031,7 @@ impl LauncherApp {
                             ui_theme::card(ui, |ui| {
                                 ui.set_min_height(430.0);
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("旧会话迁移（可选）").strong());
+                                    ui.label(egui::RichText::new("历史会话模型端点跟随切换").strong());
                                     ui.label(
                                         egui::RichText::new(format!(
                                             "已选 {} / 共 {} 条",
