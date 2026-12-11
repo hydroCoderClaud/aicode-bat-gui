@@ -15,6 +15,9 @@ Windows 桌面 GUI 应用，用于管理和启动 Claude Code，并保存常用�
 - **Codex 换模型**：在 GPT（`acc`）与 DeepSeek 之间一键切换；切换前把 `config.toml`/`models.json`/`auth.json`/`.codex-global-state.json` 备份到 `backup/codex_model/<时间戳>/`（含 sha256），**只合并写入** `model`、`model_provider`、`model_catalog_json`、`[model_providers.deepseek]`、`[desktop].enabled-reasoning-efforts` 五处，`[projects.*]`、MCP、plugins 等原样保留；写入用临时文件 + 原子改名，回读失败自动回滚；推理档位按 provider 记忆并恢复（DeepSeek 支持「无」= `none` 关闭思考）；页内可「还原到切换前配置」。注意：跨 provider 切换后需**新开会话**（provider 绑定在会话上）
 - **Key 记录列表**：保存多个 key，可增删、编辑来源/备注、一键填入「替换为 key」；记录只存在本机配置里，不会写入 `auth.json`
 
+> 遇到界面显示 `custom`、模型列表缺失、旧会话报错「supported API model names are …」、或推理档位数不对，请看
+> [docs/codex-model-endpoint.md](docs/codex-model-endpoint.md)（模型列表来源、档位交集、`custom` 兜底链、会话与端点关系）。
+
 ## 技术栈
 
 - **语言**：Pure Rust
