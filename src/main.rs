@@ -2074,7 +2074,7 @@ impl LauncherApp {
                 } else {
                     ui.label(
                         egui::RichText::new(
-                            "勾选的会话会在下次切换时改成目标端点与模型；只改 model / model_provider，不动推理档位；写库前会备份 state_5.sqlite。",
+                            "勾选的会话会在下次切换时改成目标端点与模型；只处理端点不一致的会话（已经在目标端点上的保持不变），不动推理档位；写库前会备份 state_5.sqlite。",
                         )
                         .size(12.0)
                         .weak(),

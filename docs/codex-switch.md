@@ -184,6 +184,7 @@ Codex 把 provider 绑定在会话（thread）上：
 - **执行时机**：切换流程里「关闭 ChatGPT 之后、写入 `config.toml` 之前」
 - **写库前**：用 SQLite backup API 把 `state_5.sqlite` 备份到本次快照目录（能正确处理 WAL）
 - **只改** `model` 与 `model_provider`，**不动** `reasoning_effort`（实测会被客户端改写）
+- **端点已经一致的会话不会被改动**：避免把它原本的模型（如 `deepseek-v4-pro`）覆盖成目标默认模型
 - **失败处理**：迁移失败则中止切换并重新拉起 ChatGPT，`config.toml` 尚未改动
 - **不可撤销**：迁移后如需回退，用快照目录里的 `state_5.sqlite` 整库恢复（需关闭 ChatGPT）
 

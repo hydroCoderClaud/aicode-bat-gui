@@ -138,8 +138,12 @@ pub fn migrate(
         .map(|_| "?")
         .collect::<Vec<_>>()
         .join(",");
+    // 只动「端点与目标不一致」的会话：已经在目标端点上的会话保持不变，
+    // 否则会把它的模型（例如 deepseek-v4-pro）覆盖成目标端点的默认模型。
     let sql = format!(
-        "UPDATE threads SET model_provider = ?1, model = ?2 WHERE id IN ({placeholders})"
+        "UPDATE threads SET model_provider = ?1, model = ?2 \
+          WHERE id IN ({placeholders}) \
+            AND LOWER(COALESCE(model_provider, '')) <> LOWER(?1)"
     );
     let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 2);
     let provider = target_provider.to_string();
@@ -260,6 +264,21 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 3, "备份应包含全部会话");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skips_threads_already_on_target_provider() {
+        let (dir, cfg) = temp_config();
+        seed(&cfg);
+        // b 本来就在 deepseek 上（模型 deepseek-flash），不应被改动
+        let n = migrate(&cfg, "deepseek", "deepseek-v4-pro", &["b".to_string()]).unwrap();
+        assert_eq!(n, 0, "已在目标端点的会话不应被更新");
+        let conn = rusqlite::Connection::open(db_path(&cfg)).unwrap();
+        let model: String = conn
+            .query_row("SELECT model FROM threads WHERE id='b'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(model, "deepseek-flash", "模型不应被覆盖");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
