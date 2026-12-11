@@ -2956,3 +2956,28 @@ base_url = "https://aicode.cat"
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// 快照列表用的紧凑标签：`ACC · 6.2-sol → DS · ds-flash`
+pub fn snapshot_compact_label(provider: &str, model: &str) -> String {
+    let p = match provider.trim().to_ascii_lowercase().as_str() {
+        "acc" | "gpt" => "ACC".to_string(),
+        "deepseek" => "DS".to_string(),
+        "" => String::new(),
+        other => other.to_string(),
+    };
+    let m = model.trim();
+    let short = if let Some(rest) = m.strip_prefix("gpt-") {
+        rest.to_string()
+    } else if let Some(rest) = m.strip_prefix("deepseek-") {
+        format!("ds-{rest}")
+    } else {
+        m.to_string()
+    };
+    if p.is_empty() {
+        short
+    } else if short.is_empty() {
+        p
+    } else {
+        format!("{p} · {short}")
+    }
+}

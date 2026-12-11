@@ -1211,75 +1211,7 @@ impl LauncherApp {
                 });
                     });
 
-                egui::CollapsingHeader::new("执行日志")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .max_height(220.0)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                if self.codex_log.is_empty() {
-                                    ui.label(egui::RichText::new("（尚未执行）").weak());
-                                }
-                                for line in &self.codex_log {
-                                    ui.label(egui::RichText::new(line).monospace().small());
-                                }
-                            });
-                    });
 
-                egui::CollapsingHeader::new("高级设置")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                    egui::Grid::new("codex_advanced")
-                        .num_columns(2)
-                        .spacing([8.0, 6.0])
-                        .min_col_width(60.0)
-                        .show(ui, |ui| {
-                            ui.label("auth.json:");
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut self.config_mgr.data.global.codex_auth_path,
-                                )
-                                .hint_text("留空 = 用户目录\\.codex\\auth.json")
-                                .desired_width(f32::INFINITY),
-                            );
-                            if resp.changed() {
-                                let _ = self.config_mgr.save();
-                            }
-                            ui.end_row();
-
-                            ui.label("进程名:");
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut self.config_mgr.data.global.codex_process_name,
-                                )
-                                .hint_text("留空 = ChatGPT.exe")
-                                .desired_width(f32::INFINITY),
-                            );
-                            if resp.changed() {
-                                let _ = self.config_mgr.save();
-                            }
-                            ui.end_row();
-
-                            ui.label("启动入口:");
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut self.config_mgr.data.global.codex_app_id,
-                                )
-                                .hint_text("留空 = OpenAI.Codex_2p2nqsd0c76g0!App")
-                                .desired_width(f32::INFINITY),
-                            );
-                            if resp.changed() {
-                                let _ = self.config_mgr.save();
-                            }
-                            ui.end_row();
-                        });
-                    ui.label(
-                        egui::RichText::new("启动入口可填 MSIX 的 AppID，或 ChatGPT.exe 的完整路径")
-                            .size(12.0)
-                            .weak(),
-                    );
-                    });
             });
         });
 
@@ -2025,7 +1957,7 @@ impl LauncherApp {
 
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
-                        egui::vec2((avail_w * 0.64).max(420.0), 460.0),
+                        egui::vec2((avail_w * 0.64).max(420.0), 0.0),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui_theme::card(ui, |ui| {
@@ -2218,7 +2150,7 @@ impl LauncherApp {
                     ui.add_space(ui_theme::SPACE_4);
 
                     ui.allocate_ui_with_layout(
-                        egui::vec2((avail_w * 0.32).max(300.0), 460.0),
+                        egui::vec2((avail_w * 0.32).max(300.0), 0.0),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui_theme::card(ui, |ui| {
@@ -2248,31 +2180,36 @@ impl LauncherApp {
                                                             .small(),
                                                     );
                                                 } else {
-                                                    let from = codex_model::snapshot_side_label(
-                                                        &snap.from_provider,
-                                                        &snap.from_model,
-                                                        &snap.from_effort,
-                                                    );
-                                                    let to = codex_model::snapshot_side_label(
-                                                        &snap.to_provider,
-                                                        &snap.to_model,
-                                                        &snap.to_effort,
-                                                    );
-                                                    let from: String =
-                                                        from.chars().take(28).collect();
-                                                    let to: String = to.chars().take(28).collect();
-                                                    let desc: String = format!(
+                                                    let desc = format!(
                                                         "{} → {}",
-                                                        from, to
-                                                    )
-                                                    .chars()
-                                                    .take(30)
-                                                    .collect();
+                                                        codex_model::snapshot_compact_label(
+                                                            &snap.from_provider,
+                                                            &snap.from_model
+                                                        ),
+                                                        codex_model::snapshot_compact_label(
+                                                            &snap.to_provider,
+                                                            &snap.to_model
+                                                        )
+                                                    );
                                                     ui.label(
                                                         egui::RichText::new(desc)
                                                             .monospace()
                                                             .small(),
-                                                    );
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "{} → {}\n{}",
+                                                        codex_model::snapshot_side_label(
+                                                            &snap.from_provider,
+                                                            &snap.from_model,
+                                                            &snap.from_effort
+                                                        ),
+                                                        codex_model::snapshot_side_label(
+                                                            &snap.to_provider,
+                                                            &snap.to_model,
+                                                            &snap.to_effort
+                                                        ),
+                                                        snap.stamp
+                                                    ));
                                                 }
                                                 ui.horizontal(|ui| {
                                                     ui.label(
@@ -2308,6 +2245,75 @@ impl LauncherApp {
                                         });
                                 }
                             });
+                egui::CollapsingHeader::new("执行日志")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                if self.codex_log.is_empty() {
+                                    ui.label(egui::RichText::new("（尚未执行）").weak());
+                                }
+                                for line in &self.codex_log {
+                                    ui.label(egui::RichText::new(line).monospace().small());
+                                }
+                            });
+                    });
+
+                egui::CollapsingHeader::new("高级设置")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                    egui::Grid::new("codex_advanced")
+                        .num_columns(2)
+                        .spacing([8.0, 6.0])
+                        .min_col_width(60.0)
+                        .show(ui, |ui| {
+                            ui.label("auth.json:");
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.config_mgr.data.global.codex_auth_path,
+                                )
+                                .hint_text("留空 = 用户目录\\.codex\\auth.json")
+                                .desired_width(f32::INFINITY),
+                            );
+                            if resp.changed() {
+                                let _ = self.config_mgr.save();
+                            }
+                            ui.end_row();
+
+                            ui.label("进程名:");
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.config_mgr.data.global.codex_process_name,
+                                )
+                                .hint_text("留空 = ChatGPT.exe")
+                                .desired_width(f32::INFINITY),
+                            );
+                            if resp.changed() {
+                                let _ = self.config_mgr.save();
+                            }
+                            ui.end_row();
+
+                            ui.label("启动入口:");
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.config_mgr.data.global.codex_app_id,
+                                )
+                                .hint_text("留空 = OpenAI.Codex_2p2nqsd0c76g0!App")
+                                .desired_width(f32::INFINITY),
+                            );
+                            if resp.changed() {
+                                let _ = self.config_mgr.save();
+                            }
+                            ui.end_row();
+                        });
+                    ui.label(
+                        egui::RichText::new("启动入口可填 MSIX 的 AppID，或 ChatGPT.exe 的完整路径")
+                            .size(12.0)
+                            .weak(),
+                    );
+                    });
                         },
                     );
                 });
@@ -2433,6 +2439,11 @@ impl LauncherApp {
             .map(|t| t.id.clone())
             .collect();
         self.codex_thread_selected.retain(|id| alive.contains(id));
+        if self.codex_thread_selected.is_empty() {
+            for t in self.codex_thread_candidates.iter().take(10) {
+                self.codex_thread_selected.insert(t.id.clone());
+            }
+        }
     }
 
     /// 重新读取切换前快照列表（只在进入页签、点刷新、操作完成后调用）
