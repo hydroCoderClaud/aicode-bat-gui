@@ -927,6 +927,73 @@ fn current_effort(config_path: &Path) -> String {
         .unwrap_or_else(|| "high".to_string())
 }
 
+/// 判断「当前配置已经处于目标状态」，用于界面禁用重复切换。
+///
+/// 判定不只看 provider：关键项缺失时仍视为「未就绪」，
+/// 否则用户本想用这次点击修复配置，却被误判成「无需切换」。
+pub fn is_already_active(configured: &str, kind: ModelKind) -> bool {
+    let path = resolve_config_path(configured);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return false;
+    };
+
+    let provider = doc
+        .get("model_provider")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let model = doc.get("model").and_then(|v| v.as_str()).unwrap_or("");
+
+    match kind {
+        ModelKind::Deepseek => {
+            if !provider.eq_ignore_ascii_case(PROVIDER_KEY) || model != DEEPSEEK_MODEL {
+                return false;
+            }
+            // catalog 必须指向真实存在的文件
+            let catalog = doc
+                .get("model_catalog_json")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if catalog.trim().is_empty() || !PathBuf::from(catalog).is_file() {
+                return false;
+            }
+            // 允许池必须含 none，否则界面不会出现「无」档
+            let has_none = doc
+                .get("desktop")
+                .and_then(|t| t.get(DESKTOP_EFFORTS_KEY))
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().any(|x| x.as_str() == Some("none")))
+                .unwrap_or(false);
+            if !has_none {
+                return false;
+            }
+            doc.get("model_providers")
+                .and_then(|t| t.get(PROVIDER_KEY))
+                .and_then(|t| t.get("base_url"))
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        }
+        ModelKind::Gpt => {
+            if !provider.eq_ignore_ascii_case(GPT_FALLBACK_PROVIDER) {
+                return false;
+            }
+            if model.trim().is_empty() || is_provider_of(model) {
+                return false;
+            }
+            // ACC 不应残留 DeepSeek 的 catalog
+            if doc.get("model_catalog_json").is_some() {
+                return false;
+            }
+            doc.get("model_providers")
+                .and_then(|t| t.get(GPT_FALLBACK_PROVIDER))
+                .is_some()
+        }
+    }
+}
+
 /// 校验 DeepSeek 模板：必须能解析、有 base_url，不能是占位符。
 ///
 /// 注意：GPT 不再读取模板（切回时用切换前记录的模型名），所以这里只处理 DeepSeek；
@@ -2171,6 +2238,69 @@ experimental_bearer_token = "sk-test"
         mk("20260102_000000", "deepseek", "deepseek-flash");
 
         assert_eq!(last_acc_model(&root).as_deref(), Some("gpt-6.1-sol"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_state_detects_deepseek_and_acc() {
+        let dir = temp_dir();
+        let cfg = dir.join("config.toml");
+        let models = dir.join("models.json");
+        std::fs::write(&models, "{}").unwrap();
+
+        // DeepSeek 完整状态
+        let ds = format!(
+            r#"model_provider = "deepseek"
+model = "deepseek-flash"
+model_catalog_json = '{}'
+
+[model_providers.deepseek]
+base_url = "https://api.deepseek.com/"
+wire_api = "responses"
+
+[desktop]
+enabled-reasoning-efforts = ["none", "low", "high", "max"]
+"#,
+            models.to_string_lossy().replace('\\', "\\\\")
+        );
+        std::fs::write(&cfg, &ds).unwrap();
+        assert!(is_already_active(cfg.to_str().unwrap(), ModelKind::Deepseek));
+        assert!(!is_already_active(cfg.to_str().unwrap(), ModelKind::Gpt));
+
+        // 缺 none 档 → 不算就绪（否则用户点它是为了修复）
+        let no_none = ds.replace(r#"["none", "low", "high", "max"]"#, r#"["low", "high", "max"]"#);
+        std::fs::write(&cfg, &no_none).unwrap();
+        assert!(!is_already_active(cfg.to_str().unwrap(), ModelKind::Deepseek));
+
+        // catalog 指向不存在的文件 → 不算就绪
+        let missing_catalog = ds.replace(
+            &models.to_string_lossy().replace('\\', "\\\\"),
+            r"C:\\no\\such\\models.json",
+        );
+        std::fs::write(&cfg, &missing_catalog).unwrap();
+        assert!(!is_already_active(cfg.to_str().unwrap(), ModelKind::Deepseek));
+
+        // ACC 状态
+        let acc = r#"model_provider = "acc"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "high"
+
+[model_providers.acc]
+base_url = "https://aicode.cat"
+"#;
+        std::fs::write(&cfg, acc).unwrap();
+        assert!(is_already_active(cfg.to_str().unwrap(), ModelKind::Gpt));
+        assert!(!is_already_active(cfg.to_str().unwrap(), ModelKind::Deepseek));
+
+        // ACC 残留 catalog → 不算就绪（必须放在所有表之前才是顶层键）
+        let acc_with_catalog = acc.replacen(
+            "model_reasoning_effort = \"high\"",
+            "model_reasoning_effort = \"high\"\nmodel_catalog_json = 'x'",
+            1,
+        );
+        std::fs::write(&cfg, acc_with_catalog).unwrap();
+        assert!(!is_already_active(cfg.to_str().unwrap(), ModelKind::Gpt));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

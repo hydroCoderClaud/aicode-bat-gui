@@ -209,6 +209,8 @@ struct LauncherApp {
     codex_model_templates:   Vec<codex_model::TemplateInfo>,
     /// 已缓存的切换前快照列表（避免每帧读目录与 meta.json）
     codex_model_snapshots:   Vec<codex_model::Snapshot>,
+    /// 当前配置已处于哪个端点（用于禁用重复切换；None = 都不是）
+    codex_model_active:      Option<codex_model::ModelKind>,
 }
 
 #[derive(Clone, Default)]
@@ -311,6 +313,7 @@ impl LauncherApp {
             codex_model_current_err: String::new(),
             codex_model_templates:   Vec::new(),
             codex_model_snapshots:   Vec::new(),
+            codex_model_active:      None,
         }
     }
 }
@@ -1945,18 +1948,30 @@ impl LauncherApp {
                                 );
                             }
                             ui.add_space(4.0);
+
+                            // 已在目标端点且关键项齐全：禁用按钮，避免重复关闭/重启
+                            let is_current = self.codex_model_active == Some(info.kind);
+                            let button_text = if is_current {
+                                format!("✅ 当前已是 {}", info.kind.label())
+                            } else {
+                                format!("🚀 使用 {} 模型启动", info.kind.label())
+                            };
                             let button = egui::Button::new(
-                                egui::RichText::new(format!(
-                                    "🚀 使用 {} 模型启动",
-                                    info.kind.label()
-                                ))
-                                .strong(),
+                                egui::RichText::new(button_text).strong(),
                             )
                             .min_size(egui::vec2(ui.available_width(), 42.0));
-                            if ui.add_enabled(can_start, button).clicked() {
+                            let enabled = can_start && !is_current;
+                            let resp = ui.add_enabled(enabled, button);
+                            if is_current {
+                                resp.clone().on_hover_text(
+                                    "当前配置已经是该端点，重复点击不会有任何改动",
+                                );
+                            } else if resp.clicked() {
                                 ask = Some(info.kind);
                             }
-                            let hint = if info.kind.needs_template() {
+                            let hint = if is_current {
+                                "已生效，无需切换"
+                            } else if info.kind.needs_template() {
                                 "备份 → 关闭 ChatGPT → 合并写入 → 重启"
                             } else {
                                 "备份 → 关闭 ChatGPT → 恢复切换前模型 → 重启"
@@ -2122,10 +2137,30 @@ impl LauncherApp {
     fn refresh_codex_model_snapshots(&mut self) {
         let root = codex_model::snapshot_root(&self.codex_backup_dir());
         self.codex_model_snapshots = codex_model::list_snapshots(&root);
+        self.refresh_codex_model_active();
+    }
+
+    /// 判断当前配置已处于哪个端点，供卡片禁用「重复切换」
+    fn refresh_codex_model_active(&mut self) {
+        let path = self.config_mgr.data.global.codex_config_path.clone();
+        self.codex_model_active = codex_model::ModelKind::ALL
+            .iter()
+            .copied()
+            .find(|k| codex_model::is_already_active(&path, *k));
     }
 
     fn start_codex_model(&mut self, kind: codex_model::ModelKind, ctx: &egui::Context) {
         if self.codex_model_running || self.codex_running {
+            return;
+        }
+
+        // 双保险：界面按钮已禁用，这里再拦一次，避免状态过期时重复关闭/重启
+        if codex_model::is_already_active(
+            &self.config_mgr.data.global.codex_config_path,
+            kind,
+        ) {
+            self.status = format!("当前已是 {}，无需切换", kind.label());
+            self.refresh_codex_model_active();
             return;
         }
 
