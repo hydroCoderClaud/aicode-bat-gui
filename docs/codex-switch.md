@@ -184,5 +184,6 @@ Codex 把 provider 绑定在会话（thread）上：
 | 换 Key 后仍提示旧账号 | 拉起的进程没有真正读到新文件 | 确认 ChatGPT 已退出后再手动打开 |
 | 换模型后界面仍是旧模型 | 切换时 ChatGPT 没真正关闭 | 手动退出 ChatGPT 再打开 |
 | 换模型后需要"新开会话" | thread 绑定了 provider | 新开对话 |
+| 旧会话能不能换到新端点继续用 | Codex 把 provider 绑定在会话上 | 可以改 `threads` 表（需关应用、改后整窗重启），但会话的模型必须与当前 config 的目录一致，否则显示 `custom`；详见 [research-hot-switch.md](research-hot-switch.md) 第 2 节 |
 
 > 解析类问题（`custom`、模型列表缺失、档位数异常）见 [codex-model-endpoint.md](codex-model-endpoint.md) 第 7 节。

@@ -117,3 +117,43 @@ send({"jsonrpc":"2.0","id":2,"method":"model/list",
       "params":{"modelProvider":"deepseek","cursor":None,"includeHidden":True,"limit":100}})
 # 读响应：模型名 + supportedReasoningEfforts
 ```
+
+## 2. 会话级迁移实验（thread 的端点与模型）
+
+**结论：可行，但必须整窗重启才可靠；热重启 app-server 只能刷新端点/模型/目录，档位仍不准。**
+
+### 2.1 做法
+
+改 `state_5.sqlite` 的 `threads` 行（应用关闭时）：
+
+```sql
+UPDATE threads SET model = 'deepseek-flash', model_provider = 'deepseek'
+WHERE id = '...';
+```
+
+`threads` 里与模型有关的字段：`model`、`model_provider`、`reasoning_effort`。
+
+### 2.2 实测结果
+
+| 操作 | 结果 |
+|---|---|
+| 应用关闭时改 `model` + `model_provider`，重启后打开会话 | ✅ 生效，未被回写 |
+| 会话端点与 config 一致（ACC+ACC、DeepSeek+DeepSeek） | ✅ 标签正常解析 |
+| 会话端点与 config 不一致（会话 acc、config deepseek） | ❌ 标签显示 `custom`（目录是全局单值） |
+| 反向迁移（ACC → DeepSeek → ACC） | ✅ 双向成立，回复正常 |
+| 改 `reasoning_effort` | ⚠️ 会被客户端覆盖（`high` → `xhigh` / `max`） |
+
+### 2.3 热重启的边界
+
+只停 `codex.exe`（不关窗口）、改 config 与会话后让 Electron 自动重拉：
+
+- ✅ 端点、模型、模型目录刷新
+- ❌ 推理档位列表不刷新（UI 启动时缓存的允许池）
+- ⚠️ 若杀掉时正有回合在进行，该回合会中断并报错（实测 16:30 那次）
+
+### 2.4 批量迁移的注意点
+
+- 目标端点 = 当前 `config.toml` 的 provider；目标模型 = 该端点的可用模型（如 `deepseek-flash`）
+- 不要改 `reasoning_effort`
+- 执行前用 sqlite backup API 做一致性备份（已验证可用），失败可整库还原
+- 历史 rollout 不改，只影响后续轮次
