@@ -1920,8 +1920,6 @@ impl LauncherApp {
                             continue;
                         };
                         ui_theme::card(column, |ui| {
-                            // 两卡等高：内容都低于此高度时底部对齐
-                            ui.set_min_height(198.0);
                             ui.heading(info.kind.label());
                             if info.kind.needs_template() {
                                 let file_name = info
@@ -1995,7 +1993,7 @@ impl LauncherApp {
                                 });
                             } else {
                                 // 与 DeepSeek 的 Key 行等高，保证两卡按钮位置对齐
-                                ui.add_space(34.0);
+                                ui.add_space(44.0);
                             }
 
                             // 已在目标端点且关键项齐全：禁用按钮，避免重复关闭/重启
