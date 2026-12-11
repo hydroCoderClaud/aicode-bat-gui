@@ -3015,7 +3015,10 @@ impl eframe::App for LauncherApp {
         let mut do_move_down      = false;
 
         // ── 左侧配置列表 ──────────────────────────────────────────────────────
-        egui::SidePanel::left("sidebar").width_range(200.0..=350.0).show(ctx, |ui| {
+        egui::SidePanel::left("sidebar")
+            .width_range(200.0..=350.0)
+            .default_width(320.0)
+            .show(ctx, |ui| {
             ui.add_space(4.0);
             if ui.button("➕ 新增配置").clicked() {
                 do_new = true;
