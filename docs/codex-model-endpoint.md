@@ -110,7 +110,7 @@ sendRequest("model/list", { modelProvider: getThreadModelProvider(thread), ... }
 
 ### 8. 能不能热切换（不关 ChatGPT 就换端点）
 
-**结论：不可行，不要尝试。** 以下为 2026-12-11 的实测记录。
+**结论：热切换不可行。** 8.1–8.4 均为 2026-12-11 的实测结果。
 
 #### 8.1 app-server 是「临时模式」的 stdio 子进程
 
@@ -126,13 +126,42 @@ sendRequest("model/list", { modelProvider: getThreadModelProvider(thread), ... }
 - UI 未关闭（进程数与主窗口都在），可继续使用
 - 但这只解决「进程重启」，不解决「配置由谁说了算」
 
-#### 8.3 外部改配置 + 重启 app-server：模型仍按界面走
+#### 8.3 外部改配置 + 重启 app-server：模型仍按界面走（干净复测）
 
-- 外部把 `config.toml` 的 `model` 改成 `grok-4.6`，只重启 app-server（1.8s）
-- 新建会话发送后，日志记录 `model=grok-4.7`（旧值）
-- 且 `config.toml` 在**创建会话的时刻**被写回 `grok-4.7`
-- 结论：**app-server 启动时确实重读了配置**（启动日志有 `ignoring unrecognized settings … config.toml`），
-  但**桌面版 UI 持有自己的模型选择，并在建会话时把它写回文件、随后按它下发**
+复测条件：改完配置后**只重启 app-server**，用户全程不触碰模型选择器。
+
+- 14:17:26 外部把 `config.toml` 的 `model` 改成 `gpt-6.2-astra`
+- 14:17:26 杀掉 app-server，Electron 1.8s 后拉起新 pid；配置未被改写
+- 14:20:42 用户新建会话发送，**未触碰选择器**
+- 日志：`model=grok-4.7`，新会话 `threads.model=grok-4.7`
+- `config.toml` 仍是 `gpt-6.2-astra`（mtime 未变，说明这轮没有回写）
+
+结论：**app-server 确实重读了配置，但桌面版在 `thread/start` 里显式带上了自己的模型**，
+所以 `config.toml` 只是「客户端不指定时的默认值」，对 UI 创建的会话无效。
+
+代码层证据（`app.asar`）：
+
+```js
+// thread/start 的校验：请求里可以直接带 model
+if (!check(t.model ?? t.config?.model, ...)) return t;
+
+// 每次改设置都显式下发
+updateThreadSettingsForNextTurn(threadId, { effort, model })
+sendRequest("thread/settings/update", { threadId, ...t })
+```
+
+provider 的解析优先级同样是「请求参数优先」：
+
+```js
+["request", e.modelProvider],
+["restored_thread", thread.modelProvider],
+["request_config", e.config?.model_provider],
+["effective_config", config?.model_provider],
+].find(([, v]) => v != null) ?? ["default", "openai"]
+```
+
+因此**模型与端点都由 UI 内存决定**；这份内存是在 UI 启动时初始化、之后由用户操作更新的，
+不会因为外部改文件或重启 app-server 而变化。
 
 #### 8.4 制造「不一致的目录指针」会让 UI 进错误页
 
@@ -145,10 +174,11 @@ sendRequest("model/list", { modelProvider: getThreadModelProvider(thread), ... }
 
 | 方案 | 可行性 | 说明 |
 |---|---|---|
-| 外部改文件 + 重启 app-server | ❌ | UI 内存状态覆盖文件，模型仍按界面 |
+| 外部改文件 + 重启 app-server | ❌ | app-server 会重读，但 UI 在 `thread/start` 里显式覆盖 model/provider |
 | 通过 app-server RPC（`config/batchWrite`） | ❌ | 需要控制套接字，ephemeral 模式不提供 |
 | 让桌面版连接外部 app-server（`--listen ws://` + remote host） | 🔬 未验证 | 需摸清 host 注册与认证，收益仅为省一次窗口重启 |
-| **整窗重启（当前做法）** | ✅ | 唯一确定可靠的路径 |
+| **整窗重启（当前做法）** | ✅ | 目前唯一确定可靠的路径 |
 
-**实践建议**：切换端点仍走启动器「关闭 ChatGPT → 合并写入 → 重新拉起」；
-不要试图在 ChatGPT 打开时改配置——既不会生效，还可能让 UI 进入错误页。
+**实践建议**：切换端点/模型只能走「关闭 ChatGPT → 合并写入 → 重新拉起」，
+因为 UI 的模型与 provider 是启动时初始化到内存的，外部改文件不影响它；
+同时不要制造 provider 与 catalog 不一致的中间状态（8.4 已证会进错误页）。
