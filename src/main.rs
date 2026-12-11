@@ -3,6 +3,7 @@
 mod codex;
 mod codex_model;
 mod codex_threads;
+mod ui_theme;
 mod config;
 mod keychain;
 mod launcher;
@@ -78,8 +79,8 @@ fn main() -> eframe::Result {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("CLI 启动管理器")
-        .with_inner_size([1024.0, 768.0])
-        .with_min_inner_size([640.0, 420.0]);
+        .with_inner_size([1180.0, 820.0])
+        .with_min_inner_size([960.0, 600.0]);
     if let Some(icon) = icon_data {
         viewport = viewport.with_icon(Arc::new(icon));
     }
@@ -92,44 +93,10 @@ fn main() -> eframe::Result {
         "CLI 启动管理器",
         options,
         Box::new(|cc| {
-            load_cjk_font(&cc.egui_ctx);
+            ui_theme::install_fonts(&cc.egui_ctx);
             Ok(Box::new(LauncherApp::new()))
         }),
     )
-}
-
-/// 从 Windows 系统字体目录加载 CJK 字体，使中文正常显示
-fn load_cjk_font(ctx: &egui::Context) {
-    #[cfg(target_os = "macos")]
-    let candidates: &[&str] = &[
-        "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        "/System/Library/Fonts/STHeiti Light.ttc",
-    ];
-    #[cfg(windows)]
-    let candidates: &[&str] = &[
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\simsun.ttc",
-        r"C:\Windows\Fonts\simhei.ttf",
-    ];
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    let candidates: &[&str] = &[
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-        "/usr/share/fonts/truetype/arphic/ukai.ttc",
-    ];
-
-    for path in candidates {
-        if let Ok(data) = std::fs::read(path) {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert("cjk".to_owned(), egui::FontData::from_owned(data));
-            for list in fonts.families.values_mut() {
-                list.insert(0, "cjk".to_owned());
-            }
-            ctx.set_fonts(fonts);
-            return;
-        }
-    }
 }
 
 // ── 应用状态 ──────────────────────────────────────────────────────────────────
@@ -2779,86 +2746,158 @@ impl eframe::App for LauncherApp {
         }
 
         // 主题
-        ctx.set_visuals(if self.dark_mode {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        });
+        ui_theme::apply_style(ctx, self.dark_mode);
+        // ── 顶栏（品牌 + 分段导航 + 更多菜单）──────────────────────────────
+        egui::TopBottomPanel::top("top")
+            .exact_height(ui_theme::TOP_BAR_HEIGHT)
+            .show(ctx, |ui| {
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new("CLI 启动管理器")
+                            .text_style(egui::TextStyle::Name("Title".into()))
+                            .strong(),
+                    );
+                    ui.add_space(24.0);
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.selectable_value(
+                            &mut self.active_tab,
+                            AppTab::ConfigManager,
+                            egui::RichText::new("AICLI 启动").text_style(egui::TextStyle::Body),
+                        );
+                        ui.selectable_value(
+                            &mut self.active_tab,
+                            AppTab::Keychain,
+                            egui::RichText::new("密码助手").text_style(egui::TextStyle::Body),
+                        );
+                        ui.selectable_value(
+                            &mut self.active_tab,
+                            AppTab::Codex,
+                            egui::RichText::new("换 Key").text_style(egui::TextStyle::Body),
+                        );
+                        if ENABLE_CODEX_MODEL {
+                            ui.selectable_value(
+                                &mut self.active_tab,
+                                AppTab::CodexModel,
+                                egui::RichText::new("换模型").text_style(egui::TextStyle::Body),
+                            );
+                        }
+                    });
 
-        // ── 顶栏 ──────────────────────────────────────────────────────────────
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("CLI 启动管理器");
-                ui.separator();
-                ui.selectable_value(&mut self.active_tab, AppTab::ConfigManager, "AICLI启动");
-                ui.selectable_value(&mut self.active_tab, AppTab::Keychain, "密码助手");
-                ui.selectable_value(&mut self.active_tab, AppTab::Codex, "Codex 换 Key");
-                if ENABLE_CODEX_MODEL {
-                    ui.selectable_value(&mut self.active_tab, AppTab::CodexModel, "Codex 换模型");
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(if self.dark_mode { "☀" } else { "🌙" }).clicked() {
-                        self.dark_mode = !self.dark_mode;
-                    }
-                    ui.separator();
-                    #[cfg(windows)]
-                    if ui.button("📌 注册右键菜单").on_hover_text("在文件夹右键菜单中添加「AICode 启动器」入口").clicked() {
-                        match register_context_menu() {
-                            Ok(_)  => self.status = "✅ 右键菜单注册成功".into(),
-                            Err(e) => self.status = format!("❌ 注册失败：{}", e),
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(8.0);
+                        if ui
+                            .button(if self.dark_mode { "☀" } else { "🌙" })
+                            .on_hover_text("切换浅色 / 深色")
+                            .clicked()
+                        {
+                            self.dark_mode = !self.dark_mode;
                         }
-                    }
-                    #[cfg(target_os = "macos")]
-                    if ui.button("📌 安装 Finder 右键").on_hover_text("在 Finder 文件夹右键菜单中添加「Open in AICode BAT GUI」").clicked() {
-                        match register_context_menu() {
-                            Ok(_)  => self.status = "✅ Finder 右键安装成功".into(),
-                            Err(e) => self.status = format!("❌ 安装失败：{}", e),
-                        }
-                    }
-                    #[cfg(windows)]
-                    if ui.button("🗑 卸载右键菜单").clicked() {
-                        match unregister_context_menu() {
-                            Ok(_)  => self.status = "✅ 右键菜单已卸载".into(),
-                            Err(e) => self.status = format!("❌ 卸载失败：{}", e),
-                        }
-                    }
-                    #[cfg(target_os = "macos")]
-                    if ui.button("🗑 卸载 Finder 右键").clicked() {
-                        match unregister_context_menu() {
-                            Ok(_)  => self.status = "✅ Finder 右键已卸载".into(),
-                            Err(e) => self.status = format!("❌ 卸载失败：{}", e),
-                        }
-                    }
-                    if ui.button("💾 备份").on_hover_text("备份配置和密码数据到 backup 子目录和额外备份目录").clicked() {
-                        let extra_backup = self.config_mgr.data.global.backup_directory.as_str();
-                        let extra_backup_opt = if extra_backup.is_empty() { None } else { Some(extra_backup) };
-                        match backup_data_files(
-                            &self.config_mgr.config_path,
-                            &self.keychain_mgr.config_path,
-                            extra_backup_opt,
-                        ) {
-                            Ok(msg) => self.status = format!("✅ {}", msg),
-                            Err(e)  => self.status = format!("❌ 备份失败：{}", e),
-                        }
-                    }
-                    if ui.button("📁 打开备份目录").on_hover_text("打开备份文件所在目录").clicked() {
-                        let extra_backup = self.config_mgr.data.global.backup_directory.as_str();
-                        let extra_backup_opt = if extra_backup.is_empty() { None } else { Some(extra_backup) };
-                        match open_backup_directory(&self.config_mgr.config_path, extra_backup_opt) {
-                            Ok(msg) => self.status = format!("✅ {}", msg),
-                            Err(e) => self.status = format!("❌ 打开失败：{}", e),
-                        }
-                    }
+                        ui.menu_button("更多", |ui| {
+                            ui.set_min_width(180.0);
+                            #[cfg(windows)]
+                            {
+                                if ui
+                                    .button("注册右键菜单")
+                                    .on_hover_text("在文件夹右键菜单中添加「AICode 启动器」入口")
+                                    .clicked()
+                                {
+                                    match register_context_menu() {
+                                        Ok(_) => self.status = "✅ 右键菜单注册成功".into(),
+                                        Err(e) => self.status = format!("❌ 注册失败：{}", e),
+                                    }
+                                    ui.close_menu();
+                                }
+                                if ui.button("卸载右键菜单").clicked() {
+                                    match unregister_context_menu() {
+                                        Ok(_) => self.status = "✅ 右键菜单已卸载".into(),
+                                        Err(e) => self.status = format!("❌ 卸载失败：{}", e),
+                                    }
+                                    ui.close_menu();
+                                }
+                            }
+                            #[cfg(target_os = "macos")]
+                            {
+                                if ui.button("安装 Finder 右键").clicked() {
+                                    match register_context_menu() {
+                                        Ok(_) => self.status = "✅ Finder 右键安装成功".into(),
+                                        Err(e) => self.status = format!("❌ 安装失败：{}", e),
+                                    }
+                                    ui.close_menu();
+                                }
+                                if ui.button("卸载 Finder 右键").clicked() {
+                                    match unregister_context_menu() {
+                                        Ok(_) => self.status = "✅ Finder 右键已卸载".into(),
+                                        Err(e) => self.status = format!("❌ 卸载失败：{}", e),
+                                    }
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui
+                                .button("备份数据")
+                                .on_hover_text("备份配置和密码数据到 backup 子目录和额外备份目录")
+                                .clicked()
+                            {
+                                let extra_backup = self.config_mgr.data.global.backup_directory.as_str();
+                                let extra_backup_opt = if extra_backup.is_empty() {
+                                    None
+                                } else {
+                                    Some(extra_backup)
+                                };
+                                match backup_data_files(
+                                    &self.config_mgr.config_path,
+                                    &self.keychain_mgr.config_path,
+                                    extra_backup_opt,
+                                ) {
+                                    Ok(msg) => self.status = format!("✅ {}", msg),
+                                    Err(e) => self.status = format!("❌ 备份失败：{}", e),
+                                }
+                                ui.close_menu();
+                            }
+                            if ui.button("打开备份目录").clicked() {
+                                let extra_backup = self.config_mgr.data.global.backup_directory.as_str();
+                                let extra_backup_opt = if extra_backup.is_empty() {
+                                    None
+                                } else {
+                                    Some(extra_backup)
+                                };
+                                match open_backup_directory(&self.config_mgr.config_path, extra_backup_opt) {
+                                    Ok(msg) => self.status = format!("✅ {}", msg),
+                                    Err(e) => self.status = format!("❌ 打开失败：{}", e),
+                                }
+                                ui.close_menu();
+                            }
+                        });
+                    });
                 });
             });
-        });
 
         // ── 状态栏 ────────────────────────────────────────────────────────────
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(&self.status);
+        egui::TopBottomPanel::bottom("status")
+            .exact_height(ui_theme::STATUS_BAR_HEIGHT)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    let p = ui_theme::palette(self.dark_mode);
+                    let color = if self.status.starts_with('❌') {
+                        p.danger
+                    } else if self.status.starts_with('⚠') {
+                        p.warning
+                    } else if self.status.starts_with('✅') {
+                        p.success
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    ui.label(
+                        egui::RichText::new(&self.status)
+                            .text_style(egui::TextStyle::Small)
+                            .color(color),
+                    );
+                });
             });
-        });
 
         // ── 按标签页渲染主内容 ─────────────────────────────────────────────
         match self.active_tab {
