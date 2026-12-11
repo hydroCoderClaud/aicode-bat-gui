@@ -2025,10 +2025,11 @@ impl LauncherApp {
 
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
-                        egui::vec2((avail_w * 0.64).max(420.0), 0.0),
+                        egui::vec2((avail_w * 0.64).max(420.0), 460.0),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui_theme::card(ui, |ui| {
+                                ui.set_min_height(430.0);
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new("旧会话迁移（可选）").strong());
                                     ui.label(
@@ -2051,7 +2052,7 @@ impl LauncherApp {
                                     ui.label(egui::RichText::new("目标端点").small().weak());
                                     egui::ComboBox::from_id_salt("codex_thread_target")
                                         .selected_text(target.label())
-                                        .width(96.0)
+                                        .width(88.0)
                                         .show_ui(ui, |ui| {
                                             for k in codex_model::ModelKind::ALL {
                                                 if ui
@@ -2070,7 +2071,7 @@ impl LauncherApp {
                                         } else {
                                             project.clone()
                                         })
-                                        .width(120.0)
+                                        .width(110.0)
                                         .show_ui(ui, |ui| {
                                             if ui
                                                 .selectable_label(project.is_empty(), "全部")
@@ -2096,7 +2097,7 @@ impl LauncherApp {
                                         } else {
                                             filter.clone()
                                         })
-                                        .width(96.0)
+                                        .width(88.0)
                                         .show_ui(ui, |ui| {
                                             if ui
                                                 .selectable_label(filter.is_empty(), "全部")
@@ -2118,19 +2119,19 @@ impl LauncherApp {
                                                 }
                                             }
                                         });
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut query)
+                                            .hint_text("按标题筛选")
+                                            .desired_width(130.0),
+                                    );
+                                    if resp.changed() {
+                                        filters_changed = true;
+                                    }
                                     if ui.small_button("刷新").clicked() {
                                         refresh_now = true;
                                     }
                                 });
                                 ui.horizontal(|ui| {
-                                    let resp = ui.add(
-                                        egui::TextEdit::singleline(&mut query)
-                                            .hint_text("按标题筛选")
-                                            .desired_width(180.0),
-                                    );
-                                    if resp.changed() {
-                                        filters_changed = true;
-                                    }
                                     if ui.small_button("全选本页").clicked() {
                                         for t in &visible {
                                             selected.insert(t.id.clone());
@@ -2138,6 +2139,18 @@ impl LauncherApp {
                                     }
                                     if ui.small_button("清空").clicked() {
                                         selected.clear();
+                                    }
+                                    if ui
+                                        .add_enabled(page > 0, egui::Button::new("上一页"))
+                                        .clicked()
+                                    {
+                                        page = page.saturating_sub(1);
+                                    }
+                                    if ui
+                                        .add_enabled(page + 1 < pages, egui::Button::new("下一页"))
+                                        .clicked()
+                                    {
+                                        page += 1;
                                     }
                                     ui.label(
                                         egui::RichText::new(format!(
@@ -2150,12 +2163,8 @@ impl LauncherApp {
                                         .weak(),
                                     );
                                 });
-                                ui.add_space(ui_theme::SPACE_2);
-
-                                egui::ScrollArea::vertical()
-                                    .id_salt("codex_thread_candidates")
-                                    .max_height(300.0)
-                                    .show(ui, |ui| {
+                                ui.add_space(ui_theme::SPACE_1);
+                                {
                                         for t in &visible {
                                             ui.horizontal(|ui| {
                                                 let mut checked = selected.contains(&t.id);
@@ -2170,12 +2179,12 @@ impl LauncherApp {
                                                 {
                                                     "（无工程）".to_string()
                                                 } else {
-                                                    t.project.chars().take(14).collect()
+                                                    t.project.chars().take(10).collect()
                                                 };
                                                 let title: String = if t.title.is_empty() {
                                                     t.id.chars().take(8).collect()
                                                 } else {
-                                                    t.title.chars().take(40).collect()
+                                                    t.title.chars().take(28).collect()
                                                 };
                                                 let text = format!(
                                                     "{}  \u{00b7}  {}  \u{00b7}  {} / {}",
@@ -2201,26 +2210,7 @@ impl LauncherApp {
                                                 }
                                             });
                                         }
-                                    });
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .add_enabled(page > 0, egui::Button::new("上一页"))
-                                        .clicked()
-                                    {
-                                        page = page.saturating_sub(1);
-                                    }
-                                    if ui
-                                        .add_enabled(page + 1 < pages, egui::Button::new("下一页"))
-                                        .clicked()
-                                    {
-                                        page += 1;
-                                    }
-                                    if pages == 0 {
-                                        ui.label(
-                                            egui::RichText::new("没有匹配的会话").small().weak(),
-                                        );
-                                    }
-                                });
+                                }
                             });
                         },
                     );
@@ -2232,6 +2222,7 @@ impl LauncherApp {
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui_theme::card(ui, |ui| {
+                                ui.set_min_height(430.0);
                                 ui_theme::section_title(
                                     ui,
                                     &format!(
@@ -2270,16 +2261,17 @@ impl LauncherApp {
                                                     let from: String =
                                                         from.chars().take(28).collect();
                                                     let to: String = to.chars().take(28).collect();
+                                                    let desc: String = format!(
+                                                        "{} → {}",
+                                                        from, to
+                                                    )
+                                                    .chars()
+                                                    .take(30)
+                                                    .collect();
                                                     ui.label(
-                                                        egui::RichText::new(format!("{}  →", from))
+                                                        egui::RichText::new(desc)
                                                             .monospace()
                                                             .small(),
-                                                    );
-                                                    ui.label(
-                                                        egui::RichText::new(to)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(ui.visuals().weak_text_color()),
                                                     );
                                                 }
                                                 ui.horizontal(|ui| {
