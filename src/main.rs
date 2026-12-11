@@ -184,6 +184,9 @@ struct LauncherApp {
     codex_model_rx:          Option<std::sync::mpsc::Receiver<codex_model::Event>>,
     codex_model_log:         Vec<String>,
     codex_model_auto_loaded: bool,
+    codex_deepseek_key:        String,
+    codex_deepseek_key_visible: bool,
+    codex_deepseek_key_loaded: bool,
     codex_model_current:     String,
     codex_model_current_err: String,
     codex_model_templates:   Vec<codex_model::TemplateInfo>,
@@ -303,6 +306,9 @@ impl LauncherApp {
             codex_model_rx:          None,
             codex_model_log:         Vec::new(),
             codex_model_auto_loaded: false,
+            codex_deepseek_key:        String::new(),
+            codex_deepseek_key_visible: false,
+            codex_deepseek_key_loaded: false,
             codex_model_current:     String::new(),
             codex_model_current_err: String::new(),
             codex_model_templates:   Vec::new(),
@@ -1841,8 +1847,16 @@ impl LauncherApp {
             self.codex_model_refresh_current();
             self.refresh_codex_model_templates();
         }
+        if !self.codex_deepseek_key_loaded {
+            self.codex_deepseek_key_loaded = true;
+            if let Ok(k) = codex_model::read_template_token(codex_model::ModelKind::Deepseek) {
+                self.codex_deepseek_key = k;
+            }
+        }
 
         let mut do_refresh = false;
+        let mut do_save_ds_key = false;
+        let mut do_reload_ds_key = false;
         let mut ask: Option<codex_model::ModelKind> = None;
         let mut ask_restore: Option<String> = None;
 
@@ -1980,6 +1994,53 @@ impl LauncherApp {
                         });
                     }
                 });
+
+                // ── DeepSeek Key ─────────────────────────────────────────
+                ui.add_space(ui_theme::SPACE_4);
+                ui_theme::card(ui, |ui| {
+                    ui_theme::section_title(ui, "DeepSeek Key");
+                    ui_theme::hint(
+                        ui,
+                        "写入 config.deepseek.toml 的 experimental_bearer_token；下次切到 DeepSeek 时生效。",
+                    );
+                    ui.add_space(ui_theme::SPACE_2);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.codex_deepseek_key)
+                                .password(!self.codex_deepseek_key_visible)
+                                .hint_text("sk-...")
+                                .desired_width(420.0),
+                        );
+                        let eye = if self.codex_deepseek_key_visible { "🙈" } else { "👁" };
+                        if ui.small_button(eye).on_hover_text("显示/隐藏").clicked() {
+                            self.codex_deepseek_key_visible = !self.codex_deepseek_key_visible;
+                        }
+                        if ui.small_button("📋").on_hover_text("复制").clicked() {
+                            let k = self.codex_deepseek_key.clone();
+                            ui.output_mut(|o| o.copied_text = k);
+                        }
+                        if ui
+                            .button("💾 保存")
+                            .on_hover_text("写入 config.deepseek.toml（自动备份为 .toml.bak）")
+                            .clicked()
+                        {
+                            do_save_ds_key = true;
+                        }
+                        if ui
+                            .small_button("🔄 读取")
+                            .on_hover_text("从模板重新读取")
+                            .clicked()
+                        {
+                            do_reload_ds_key = true;
+                        }
+                    });
+                    if let Ok(p) = codex_model::resolve_template(codex_model::ModelKind::Deepseek)
+                    {
+                        ui.add_space(ui_theme::SPACE_1);
+                        ui_theme::hint(ui, &format!("模板：{}", p.display()));
+                    }
+                });
+                ui.add_space(ui_theme::SPACE_4);
 
                 ui_theme::hint(
                     ui,
@@ -2416,6 +2477,25 @@ impl LauncherApp {
             self.codex_model_refresh_current();
             self.refresh_codex_model_templates();
             self.status = "已刷新 config.toml / 模板状态".into();
+        }
+        if do_reload_ds_key {
+            match codex_model::read_template_token(codex_model::ModelKind::Deepseek) {
+                Ok(k) => {
+                    self.codex_deepseek_key = k;
+                    self.status = "已重新读取 DeepSeek key".into();
+                }
+                Err(e) => self.status = format!("❌ {e}"),
+            }
+        }
+        if do_save_ds_key {
+            let key = self.codex_deepseek_key.clone();
+            match codex_model::write_template_token(codex_model::ModelKind::Deepseek, &key) {
+                Ok(path) => {
+                    self.status = format!("✅ DeepSeek key 已写入 {}", path.display());
+                    self.refresh_codex_model_templates();
+                }
+                Err(e) => self.status = format!("❌ 保存失败：{e}"),
+            }
         }
         if let Some(kind) = ask {
             self.codex_confirm = Some(CodexConfirm::Model(kind));

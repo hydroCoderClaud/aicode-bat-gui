@@ -196,6 +196,79 @@ pub fn resolve_template(kind: ModelKind) -> Result<PathBuf, String> {
     ))
 }
 
+// ── 模板里的 DeepSeek key ───────────────────────────────────────────────────
+
+const TOKEN_KEY: &str = "experimental_bearer_token";
+
+fn is_token_line(line: &str) -> bool {
+    line.trim_start().starts_with(TOKEN_KEY)
+}
+
+/// 从模板文本里解析 `experimental_bearer_token = "sk-..."`
+pub fn parse_token(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if is_token_line(line) {
+            if let Some((_, value)) = line.split_once('=') {
+                let v = value.trim().trim_matches('"').trim_matches('\'');
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 替换模板文本里的 token 行，保留其余内容与缩进；找不到该行返回 None
+pub fn replace_token(text: &str, token: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len() + token.len());
+    let mut replaced = false;
+    for line in text.lines() {
+        if is_token_line(line) {
+            let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+            out.push_str(&format!("{indent}{TOKEN_KEY} = \"{token}\""));
+            replaced = true;
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    if replaced {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// 读取模板中的 DeepSeek key
+pub fn read_template_token(kind: ModelKind) -> Result<String, String> {
+    let path = resolve_template(kind)?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+    parse_token(&text).ok_or_else(|| format!("{} 中没有 {TOKEN_KEY}", path.display()))
+}
+
+/// 写入模板中的 DeepSeek key（先备份为 .toml.bak，再原子替换）
+pub fn write_template_token(kind: ModelKind, token: &str) -> Result<PathBuf, String> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Err("key 不能为空".to_string());
+    }
+    if token.contains('"') || token.chars().any(|c| c.is_control()) {
+        return Err("key 不能包含引号或控制字符".to_string());
+    }
+    let path = resolve_template(kind)?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+    let updated = replace_token(&text, token)
+        .ok_or_else(|| format!("{} 中没有 {TOKEN_KEY} 行", path.display()))?;
+    let _ = std::fs::copy(&path, path.with_extension("toml.bak"));
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, updated).map_err(|e| format!("写入 {} 失败：{e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("替换 {} 失败：{e}", path.display()))?;
+    Ok(path)
+}
+
 // ── 备份目录 ────────────────────────────────────────────────────────────────
 
 /// 快照根目录：<备份目录>/codex_model/
@@ -2955,6 +3028,15 @@ base_url = "https://aicode.cat"
             .output();
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn token_parse_and_replace_roundtrip() {
+        let text = "[model_providers.deepseek]\nname = \"deepseek\"\nexperimental_bearer_token = \"sk-old\"\n";
+        assert_eq!(parse_token(text).as_deref(), Some("sk-old"));
+        let out = replace_token(text, "sk-new").expect("应替换 token 行");
+        assert_eq!(parse_token(&out).as_deref(), Some("sk-new"));
+        assert!(out.contains("name = \"deepseek\""));
+        assert!(replace_token("[other]\nkey = 1\n", "sk").is_none());
+    }
 }
 
 /// 快照列表用的紧凑标签：`ACC · 6.2-sol → DS · ds-flash`
@@ -2980,4 +3062,5 @@ pub fn snapshot_compact_label(provider: &str, model: &str) -> String {
     } else {
         format!("{p} · {short}")
     }
+
 }
