@@ -39,6 +39,14 @@ impl ModelKind {
         }
     }
 
+    /// 该端点对应的 `model_provider` 值
+    pub fn provider_key(self) -> &'static str {
+        match self {
+            ModelKind::Gpt => GPT_FALLBACK_PROVIDER,
+            ModelKind::Deepseek => PROVIDER_KEY,
+        }
+    }
+
     /// DeepSeek 需要模板提供 provider 片段；ACC 的 provider 段本来就在 config.toml 里，不需要模板。
     pub fn needs_template(self) -> bool {
         self == ModelKind::Deepseek

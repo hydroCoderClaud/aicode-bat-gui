@@ -220,6 +220,8 @@ struct LauncherApp {
     codex_thread_filter:     String,
     /// 按工程/标题搜索
     codex_thread_query:      String,
+    /// 迁移目标端点（None = 自动取当前端点的另一端）
+    codex_thread_target:     Option<codex_model::ModelKind>,
     /// 列表最多显示多少条（默认 10）
     codex_thread_limit:      usize,
 }
@@ -329,6 +331,7 @@ impl LauncherApp {
             codex_thread_selected:   std::collections::HashSet::new(),
             codex_thread_filter:     String::new(),
             codex_thread_query:      String::new(),
+            codex_thread_target:     None,
             codex_thread_limit:      10,
         }
     }
@@ -1516,7 +1519,17 @@ impl LauncherApp {
             .unwrap_or_default();
 
         let kind_for_ui = kind.clone();
-        let migrate_count = self.codex_thread_selected.len();
+        let migrate_count = match &kind_for_ui {
+            CodexConfirm::Model(m) => {
+                let target = self.codex_thread_target.unwrap_or(*m);
+                if target == *m {
+                    self.codex_thread_selected.len()
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
         egui::Window::new("请确认")
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .collapsible(false)
@@ -2045,6 +2058,13 @@ impl LauncherApp {
                 let mut limit = self.codex_thread_limit.max(1);
                 let mut selected = self.codex_thread_selected.clone();
                 let mut refresh_now = false;
+                let mut target = self.codex_thread_target.unwrap_or_else(|| {
+                    match self.codex_model_active {
+                        Some(codex_model::ModelKind::Gpt) => codex_model::ModelKind::Deepseek,
+                        _ => codex_model::ModelKind::Gpt,
+                    }
+                });
+                let mut target_changed = false;
 
                 let total = candidates.len();
                 let matched: Vec<codex_threads::ThreadEntry> = candidates
@@ -2080,6 +2100,19 @@ impl LauncherApp {
                         .weak(),
                     );
                     ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("目标端点").small().weak());
+                        egui::ComboBox::from_id_salt("codex_thread_target")
+                            .selected_text(target.label())
+                            .width(100.0)
+                            .show_ui(ui, |ui| {
+                                for k in codex_model::ModelKind::ALL {
+                                    if ui.selectable_label(target == k, k.label()).clicked() {
+                                        target = k;
+                                        target_changed = true;
+                                    }
+                                }
+                            });
+                        ui.separator();
                         ui.label(egui::RichText::new("provider").small().weak());
                         egui::ComboBox::from_id_salt("codex_thread_filter")
                             .selected_text(if filter.is_empty() {
@@ -2204,7 +2237,8 @@ impl LauncherApp {
                 self.codex_thread_query = query;
                 self.codex_thread_limit = limit;
                 self.codex_thread_selected = selected;
-                if refresh_now {
+                self.codex_thread_target = Some(target);
+                if refresh_now || target_changed {
                     self.refresh_codex_thread_candidates();
                 }
 
@@ -2358,8 +2392,14 @@ impl LauncherApp {
     fn refresh_codex_thread_candidates(&mut self) {
         let configured = self.config_mgr.data.global.codex_config_path.clone();
         let path = codex_model::resolve_config_path(&configured);
-        // 列出全部未归档会话：迁移目标是切换后的端点，不能按当前端点预筛。
-        self.codex_thread_candidates = codex_threads::list_threads(&path);
+        let target = self.codex_thread_target.unwrap_or_else(|| {
+            match self.codex_model_active {
+                Some(codex_model::ModelKind::Gpt) => codex_model::ModelKind::Deepseek,
+                _ => codex_model::ModelKind::Gpt,
+            }
+        });
+        self.codex_thread_candidates =
+            codex_threads::list_not_on_target(&path, target.provider_key());
 
         // 勾选项里已经不存在的 id 清掉，避免计数虚高
         let alive: std::collections::HashSet<String> = self
@@ -2416,7 +2456,19 @@ impl LauncherApp {
         self.codex_model_log.clear();
         self.codex_model_log
             .push(format!("开始切换到 {} 模型…", kind.label()));
-        let migrate_ids: Vec<String> = self.codex_thread_selected.iter().cloned().collect();
+        let migrate_ids: Vec<String> = {
+            let target = self.codex_thread_target.unwrap_or(kind);
+            if target == kind {
+                self.codex_thread_selected.iter().cloned().collect()
+            } else {
+                self.codex_model_log.push(format!(
+                    "⚠ 迁移目标选的是 {}，本次切换是 {}，已跳过会话迁移",
+                    target.label(),
+                    kind.label()
+                ));
+                Vec::new()
+            }
+        };
 
         std::thread::spawn(move || {
             let mut send = |msg: String| {
