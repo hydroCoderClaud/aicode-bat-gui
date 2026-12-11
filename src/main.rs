@@ -28,6 +28,18 @@ extern "system" {
     fn GetLastError() -> u32;
 }
 #[cfg(windows)]
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: isize,
+        op: *const u16,
+        file: *const u16,
+        params: *const u16,
+        dir: *const u16,
+        show: i32,
+    ) -> isize;
+}
+#[cfg(windows)]
 const SW_HIDE: i32 = 0;
 #[cfg(windows)]
 const SW_SHOW: i32 = 5;
@@ -657,6 +669,17 @@ impl LauncherApp {
                                 if ui.small_button("复制").clicked() {
                                     ui.output_mut(|o| o.copied_text = form.fields[i].1.clone());
                                     self.status = format!("已复制「{}」", form.fields[i].0);
+                                }
+                                if !secret && looks_like_url(&form.fields[i].1) {
+                                    if ui
+                                        .small_button("打开")
+                                        .on_hover_text("用默认浏览器打开该网址")
+                                        .clicked()
+                                    {
+                                        open_url_in_browser(&form.fields[i].1);
+                                        self.status =
+                                            format!("已在浏览器打开「{}」", form.fields[i].0);
+                                    }
                                 }
                                 if secret {
                                     let eye = if visible { "🙈" } else { "👁" };
@@ -3476,6 +3499,47 @@ fn resolve_keychain_path() -> String {
 }
 
 /// 判断字段是否为敏感字段（密码、密钥等），用于默认遮盖显示
+/// 粗略判断字符串是否像网址：http(s)://、www. 开头，或 domain.tld[/path] 形式
+fn looks_like_url(value: &str) -> bool {
+    let t = value.trim();
+    if t.is_empty() || t.len() > 2048 || t.chars().any(|c| c.is_whitespace()) {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.") {
+        return true;
+    }
+    // 邮箱、非 http 协议（ftp://、ssh://）、Windows 路径都不当作可打开网址
+    if t.contains('@') || t.contains("://") || t.contains('\\') {
+        return false;
+    }
+    let host = t.split('/').next().unwrap_or("");
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    let tld = parts[parts.len() - 1];
+    (2..=24).contains(&tld.len()) && tld.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+/// 用系统默认浏览器打开网址；无协议时按 https 补全
+#[cfg(windows)]
+fn open_url_in_browser(url: &str) {
+    let t = url.trim();
+    let target = if t.to_ascii_lowercase().starts_with("http://")
+        || t.to_ascii_lowercase().starts_with("https://")
+    {
+        t.to_string()
+    } else {
+        format!("https://{t}")
+    };
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        ShellExecuteW(0, op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
+    }
+}
+
 fn is_secret_field(key: &str) -> bool {
     let k = key.to_lowercase();
     k.contains("密码") || k.contains("password") || k.contains("secret")
@@ -3983,6 +4047,30 @@ mod ui_smoke_tests {
 
     /// 在不需要真实窗口的情况下渲染一遍「Codex 换模型」tab，
     /// 用来提前发现布局代码在运行时的 panic。
+    #[test]
+    fn url_detection_matches_common_shapes() {
+        for ok in [
+            "https://example.com",
+            "http://a.b/c?d=1",
+            "www.example.com",
+            "example.com",
+            "sub.example.co.uk/path",
+        ] {
+            assert!(looks_like_url(ok), "应识别为网址: {ok}");
+        }
+        for bad in [
+            "",
+            "not a url",
+            "sk-abc123def",
+            "user@example.com",
+            "ftp://example.com",
+            "localhost",
+            "C:\\path\\file.txt",
+        ] {
+            assert!(!looks_like_url(bad), "不应识别为网址: {bad}");
+        }
+    }
+
     #[test]
     fn codex_model_tab_renders_without_panic() {
         let mut app = LauncherApp::new();
