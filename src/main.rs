@@ -216,6 +216,8 @@ struct LauncherApp {
     codex_thread_candidates: Vec<codex_threads::ThreadEntry>,
     /// 用户勾选要迁移的会话 id
     codex_thread_selected:   std::collections::HashSet<String>,
+    /// provider 过滤器（空 = 全部）
+    codex_thread_filter:     String,
 }
 
 #[derive(Clone, Default)]
@@ -321,6 +323,7 @@ impl LauncherApp {
             codex_model_active:      None,
             codex_thread_candidates: Vec::new(),
             codex_thread_selected:   std::collections::HashSet::new(),
+            codex_thread_filter:     String::new(),
         }
     }
 }
@@ -2018,31 +2021,42 @@ impl LauncherApp {
                 // ── 会话迁移（可选）───────────────────────────────────────
                 ui.add_space(6.0);
                 ui.separator();
+                let candidates = self.codex_thread_candidates.clone();
+                let mut providers: Vec<String> = candidates
+                    .iter()
+                    .map(|t| t.provider.clone())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                providers.retain(|p| !p.is_empty());
+                let mut filter = self.codex_thread_filter.clone();
+                if !filter.is_empty()
+                    && !providers.iter().any(|p| p.eq_ignore_ascii_case(&filter))
+                {
+                    filter.clear();
+                }
+                let visible: Vec<codex_threads::ThreadEntry> = candidates
+                    .iter()
+                    .filter(|t| filter.is_empty() || t.provider.eq_ignore_ascii_case(&filter))
+                    .cloned()
+                    .collect();
+                let mut selected = self.codex_thread_selected.clone();
+                let mut refresh_now = false;
+
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("⇄ 旧会话迁移（可选）").strong());
-                    if self.codex_thread_selected.is_empty() {
-                        ui.label(
-                            egui::RichText::new(format!("{} 条可迁移", self.codex_thread_candidates.len()))
-                                .small()
-                                .weak(),
-                        );
-                    } else {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "已选 {} / {} 条",
-                                self.codex_thread_selected.len(),
-                                self.codex_thread_candidates.len()
-                            ))
-                            .small()
-                            .strong(),
-                        );
-                    }
-                });
-                let candidates = self.codex_thread_candidates.clone();
-                if candidates.is_empty() {
                     ui.label(
-                        egui::RichText::new("没有与当前端点不一致的会话").small().weak(),
+                        egui::RichText::new(format!(
+                            "已选 {} / 可迁移 {}",
+                            selected.len(),
+                            candidates.len()
+                        ))
+                        .small()
+                        .weak(),
                     );
+                });
+                if candidates.is_empty() {
+                    ui.label(egui::RichText::new("没有与当前端点不一致的会话").small().weak());
                 } else {
                     ui.label(
                         egui::RichText::new(
@@ -2052,24 +2066,56 @@ impl LauncherApp {
                         .weak(),
                     );
                     ui.horizontal(|ui| {
-                        if ui.small_button("全选").clicked() {
-                            for t in &candidates {
-                                self.codex_thread_selected.insert(t.id.clone());
+                        ui.label(egui::RichText::new("provider").small().weak());
+                        egui::ComboBox::from_id_salt("codex_thread_filter")
+                            .selected_text(if filter.is_empty() {
+                                "全部".to_string()
+                            } else {
+                                filter.clone()
+                            })
+                            .width(110.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(filter.is_empty(), "全部")
+                                    .clicked()
+                                {
+                                    filter.clear();
+                                }
+                                for p in &providers {
+                                    if ui
+                                        .selectable_label(
+                                            filter.eq_ignore_ascii_case(p),
+                                            p.as_str(),
+                                        )
+                                        .clicked()
+                                    {
+                                        filter = p.clone();
+                                    }
+                                }
+                            });
+                        if ui.small_button("全选本页").clicked() {
+                            for t in &visible {
+                                selected.insert(t.id.clone());
                             }
                         }
                         if ui.small_button("清空").clicked() {
-                            self.codex_thread_selected.clear();
+                            selected.clear();
                         }
                         if ui.small_button("刷新").clicked() {
-                            self.refresh_codex_thread_candidates();
+                            refresh_now = true;
                         }
+                        ui.label(
+                            egui::RichText::new(format!("显示 {} 条", visible.len()))
+                                .small()
+                                .weak(),
+                        );
                     });
                     egui::ScrollArea::vertical()
                         .id_salt("codex_thread_candidates")
-                        .max_height(130.0)
+                        .max_height(140.0)
                         .show(ui, |ui| {
-                            for t in &candidates {
-                                let mut checked = self.codex_thread_selected.contains(&t.id);
+                            for t in &visible {
+                                let mut checked = selected.contains(&t.id);
                                 let title: String = if t.title.is_empty() {
                                     t.id.chars().take(8).collect()
                                 } else {
@@ -2081,13 +2127,19 @@ impl LauncherApp {
                                     .changed()
                                 {
                                     if checked {
-                                        self.codex_thread_selected.insert(t.id.clone());
+                                        selected.insert(t.id.clone());
                                     } else {
-                                        self.codex_thread_selected.remove(&t.id);
+                                        selected.remove(&t.id);
                                     }
                                 }
                             }
                         });
+                }
+
+                self.codex_thread_filter = filter;
+                self.codex_thread_selected = selected;
+                if refresh_now {
+                    self.refresh_codex_thread_candidates();
                 }
 
                 // ── 还原到某次切换前的配置 ──────────────────────────────────

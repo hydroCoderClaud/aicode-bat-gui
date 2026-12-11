@@ -174,6 +174,22 @@ Codex 把 provider 绑定在会话（thread）上：
 - 切换必须"关闭 → 写配置 → 重新拉起"，只改文件不会生效
 - 界面上的 `custom` 表示"当前会话的模型在目录里找不到"，不是配置错误
 
+### 3.9 旧会话迁移（可选，随切换执行）
+
+切换端点后，旧会话仍绑定原 provider，续聊会报 `supported API model names are …`。
+页面上的「⇄ 旧会话迁移（可选）」可以**勾选**需要跟随迁移的会话，随下一次切换一起处理。
+
+- **列表来源**：`state_5.sqlite` 的 `threads` 表中 `model_provider` 与当前端点不一致、且未归档的会话
+- **筛选**：可按 provider 过滤（`acc` / `openai` / `custom` …），「全选本页」只选当前筛选结果
+- **执行时机**：切换流程里「关闭 ChatGPT 之后、写入 `config.toml` 之前」
+- **写库前**：用 SQLite backup API 把 `state_5.sqlite` 备份到本次快照目录（能正确处理 WAL）
+- **只改** `model` 与 `model_provider`，**不动** `reasoning_effort`（实测会被客户端改写）
+- **失败处理**：迁移失败则中止切换并重新拉起 ChatGPT，`config.toml` 尚未改动
+- **不可撤销**：迁移后如需回退，用快照目录里的 `state_5.sqlite` 整库恢复（需关闭 ChatGPT）
+
+注意：迁移只解决“能继续聊”，历史轮次的模型记录不会改写；跨模型续聊时上下文里的工具调用格式
+可能不被新模型识别，属于预期行为。
+
 ---
 
 ## 4. 常见问题
