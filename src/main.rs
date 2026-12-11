@@ -207,6 +207,8 @@ struct LauncherApp {
     codex_model_current:     String,
     codex_model_current_err: String,
     codex_model_templates:   Vec<codex_model::TemplateInfo>,
+    /// 已缓存的切换前快照列表（避免每帧读目录与 meta.json）
+    codex_model_snapshots:   Vec<codex_model::Snapshot>,
 }
 
 #[derive(Clone, Default)]
@@ -308,6 +310,7 @@ impl LauncherApp {
             codex_model_current:     String::new(),
             codex_model_current_err: String::new(),
             codex_model_templates:   Vec::new(),
+            codex_model_snapshots:   Vec::new(),
         }
     }
 }
@@ -1531,10 +1534,17 @@ impl LauncherApp {
                             restore_name.as_str()
                         }
                     ),
-                    CodexConfirm::Model(model) => format!(
-                        "确认后将：备份 config.toml / models.json / auth.json → 关闭 ChatGPT（会中断正在生成的回复，历史会话不受影响）→ 合并写入模型配置（其余配置原样保留）→ 重新拉起 ChatGPT。\n使用 {}。",
-                        model.template_file()
-                    ),
+                    CodexConfirm::Model(model) => {
+                        let tail = if model.needs_template() {
+                            format!("使用模板 {}。", model.template_file())
+                        } else {
+                            "ACC 不需要模板：恢复切换前的模型名与档位。".to_string()
+                        };
+                        format!(
+                            "确认后将：备份 config.toml / models.json / auth.json / .codex-global-state.json → 关闭 ChatGPT（会中断正在生成的回复，历史会话不受影响）→ 合并写入模型配置（其余配置原样保留）→ 重新拉起 ChatGPT。\n{}",
+                            tail
+                        )
+                    }
                     CodexConfirm::ModelRestore(stamp) => format!(
                         "确认后将：备份当前 config.toml → 关闭 ChatGPT → 用 {} 的配置覆盖 config.toml → 重新拉起 ChatGPT。",
                         stamp
@@ -1979,8 +1989,7 @@ impl LauncherApp {
                 ui.add_space(6.0);
                 ui.separator();
                 ui.label(egui::RichText::new("↩ 还原到切换前的配置").strong());
-                let snapshots =
-                    codex_model::list_snapshots(&codex_model::snapshot_root(&self.codex_backup_dir()));
+                let snapshots = self.codex_model_snapshots.clone();
                 if snapshots.is_empty() {
                     ui.label(egui::RichText::new("（还没有备份）").small().weak());
                 } else {
@@ -2106,6 +2115,13 @@ impl LauncherApp {
             .copied()
             .map(codex_model::inspect_template)
             .collect();
+        self.refresh_codex_model_snapshots();
+    }
+
+    /// 重新读取切换前快照列表（只在进入页签、点刷新、操作完成后调用）
+    fn refresh_codex_model_snapshots(&mut self) {
+        let root = codex_model::snapshot_root(&self.codex_backup_dir());
+        self.codex_model_snapshots = codex_model::list_snapshots(&root);
     }
 
     fn start_codex_model(&mut self, kind: codex_model::ModelKind, ctx: &egui::Context) {
@@ -2154,10 +2170,11 @@ impl LauncherApp {
         }
 
         let backup_dir = self.codex_backup_dir();
-        let root = codex_model::snapshot_root(&backup_dir);
-        let Some(snapshot) = codex_model::list_snapshots(&root)
-            .into_iter()
+        let Some(snapshot) = self
+            .codex_model_snapshots
+            .iter()
             .find(|s| s.stamp == stamp)
+            .cloned()
         else {
             self.status = format!("❌ 找不到 {} 的备份，请刷新后重试", stamp);
             return;

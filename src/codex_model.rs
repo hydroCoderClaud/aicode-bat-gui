@@ -201,11 +201,6 @@ fn new_snapshot_dir(root: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn file_sha256(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(sha256_hex(&bytes))
-}
-
 /// 用 sha256 记录备份完整性；回滚前用同一算法校验
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -307,19 +302,24 @@ fn backup_before_switch(
             logger.step(format!("{} 不存在，跳过备份", src.display()));
             continue;
         }
+        // 一次读入内存：既避免「读两次之间源文件被改写」的竞态（ChatGPT 运行中会重写
+        // config.toml），也把 5 次全量读降为 2 次。
+        let bytes = std::fs::read(src)
+            .map_err(|e| format!("读取 {} 失败：{}（本次切换已中止）", src.display(), e))?;
         let dest = dir.join(label);
-        std::fs::copy(src, &dest)
+        std::fs::write(&dest, &bytes)
             .map_err(|e| format!("备份 {} 失败：{}（本次切换已中止）", src.display(), e))?;
 
         // 复制后立即回读校验，避免拿到半个文件
-        let ok = file_sha256(src).is_some() && file_sha256(src) == file_sha256(&dest);
-        if !ok {
+        let copied = std::fs::read(&dest)
+            .map_err(|e| format!("回读备份 {} 失败：{}", dest.display(), e))?;
+        if copied != bytes {
             return Err(format!(
-                "备份 {} 后校验失败（本次切换已中止）",
+                "备份 {} 后校验失败（内容不一致，本次切换已中止）",
                 src.display()
             ));
         }
-        let hash = file_sha256(&dest).unwrap_or_default();
+        let hash = sha256_hex(&bytes);
         std::fs::write(dir.join(format!("{}.sha256", label)), &hash)
             .map_err(|e| format!("写入 {}.sha256 失败：{}", label, e))?;
         saved.push(label.to_string());
@@ -381,8 +381,37 @@ fn restore_from_snapshot(
 
     if config_path.exists() {
         let dir = new_snapshot_dir(root)?;
-        std::fs::copy(config_path, dir.join("config.toml"))
+        let bytes = std::fs::read(config_path)
+            .map_err(|e| format!("还原前读取当前配置失败：{}", e))?;
+        std::fs::write(dir.join("config.toml"), &bytes)
             .map_err(|e| format!("还原前备份当前配置失败：{}", e))?;
+
+        // 也写 meta.json：否则列表里只剩时间戳，看不出这是哪一版
+        let text = String::from_utf8_lossy(&bytes);
+        let cur_model = parse_model(&text).unwrap_or_default();
+        let cur_provider = find_top_level_value(&text, "model_provider")
+            .unwrap_or("")
+            .to_string();
+        let cur_effort = find_top_level_value(&text, "model_reasoning_effort")
+            .unwrap_or("")
+            .to_string();
+        let meta = SnapshotMeta {
+            created: dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            from_model: cur_model.clone(),
+            from_provider: cur_provider.clone(),
+            from_catalog: String::new(),
+            from_effort: cur_effort.clone(),
+            from_desktop_efforts: String::new(),
+            to_model: cur_model,
+            to_provider: cur_provider,
+            to_effort: cur_effort,
+            files: vec!["config.toml".to_string()],
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        write_meta(&dir, &meta)?;
         logger.step(format!("已把当前配置另存到 {}", dir.display()));
     }
 
@@ -467,6 +496,8 @@ struct Merged {
     provider: String,
     /// 本次新增了 [model_providers.deepseek]
     added_provider: bool,
+    /// 切回 ACC 时是否因缺少记录而使用了常量兜底（用于提示，避免静默降级）
+    used_fallback_model: bool,
     /// 切换前的 model / model_provider（GPT 回切就是用它）
     prev_model: String,
     prev_provider: String,
@@ -626,7 +657,7 @@ fn merge_model(
         .map(|v| v.to_string().trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let (model, provider, added_provider) = match kind {
+    let (model, provider, added_provider, used_fallback_model) = match kind {
         ModelKind::Deepseek => {
             let text = template_text
                 .ok_or_else(|| "缺少 DeepSeek 模板".to_string())?;
@@ -667,12 +698,13 @@ fn merge_model(
                 DEEPSEEK_MODEL.to_string(),
                 PROVIDER_KEY.to_string(),
                 added,
+                false,
             )
         }
         ModelKind::Gpt => {
             // 切回 GPT：优先用「切到 DeepSeek 之前」记录下的模型名，
             // 而不是当前文件里的值（那是 deepseek-flash）。
-            let remembered_model = remembered
+            let from_record = remembered
                 .map(|r| r.model.trim().to_string())
                 .filter(|m| !m.is_empty() && !is_provider_of(m))
                 .or_else(|| {
@@ -682,8 +714,12 @@ fn merge_model(
                     } else {
                         Some(m.to_string())
                     }
-                })
-                .unwrap_or_else(|| GPT_FALLBACK_MODEL.to_string());
+                });
+
+            // 记录缺失时才用常量兜底，并把这一事实回传给调用方记日志，避免静默降级
+            let used_fallback_model = from_record.is_none();
+            let remembered_model =
+                from_record.unwrap_or_else(|| GPT_FALLBACK_MODEL.to_string());
 
             let remembered_provider = remembered
                 .map(|r| r.provider.trim().to_string())
@@ -742,7 +778,12 @@ fn merge_model(
                 },
             }
 
-            (remembered_model, remembered_provider, false)
+            (
+                remembered_model,
+                remembered_provider,
+                false,
+                used_fallback_model,
+            )
         }
     };
 
@@ -793,6 +834,7 @@ fn merge_model(
         model,
         provider,
         added_provider,
+        used_fallback_model,
         prev_model,
         prev_provider,
         prev_catalog,
@@ -1002,8 +1044,33 @@ fn write_config_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
 
 /// 桌面版把「当前模型选择」存在这个状态文件的 atom 里。
 /// config.toml 的 model 只决定默认值，界面标签看的是这里，所以切换时要一起同步。
-const OWNER_ATOMS_KEY: &str = "electron-owner-atoms:signed-out";
+///
+/// 注意：atom 的键带身份维度后缀（如 `electron-owner-atoms:signed-out`、
+/// `electron-owner-atoms:<account-id>`），不能写死某个后缀——否则登录后同步会静默失效。
+const OWNER_ATOMS_PREFIX: &str = "electron-owner-atoms";
 const RECENT_MODELS_ATOM: &str = "composer-recent-model-configurations-v1";
+
+/// 把「模型 + 档位」写进一个 atom 表
+fn upsert_recent_model(atoms: &mut serde_json::Map<String, serde_json::Value>, model: &str, effort: &str) {
+    let entry = serde_json::json!({
+        "model": model,
+        "reasoningEffort": effort,
+        "serviceTier": serde_json::Value::Null,
+    });
+
+    match atoms.get_mut(RECENT_MODELS_ATOM) {
+        Some(serde_json::Value::Array(items)) => {
+            items.retain(|x| x.get("model").and_then(|m| m.as_str()) != Some(model));
+            items.insert(0, entry);
+            if items.len() > 20 {
+                items.truncate(20);
+            }
+        }
+        _ => {
+            atoms.insert(RECENT_MODELS_ATOM.to_string(), serde_json::json!([entry]));
+        }
+    }
+}
 
 /// 把桌面版的模型选择同步成 `model`/`effort`。
 /// 失败只记日志、不影响切换本身（配置已经改好，用户仍可在界面里手动选）。
@@ -1034,33 +1101,40 @@ fn sync_composer_selection(
         }
     };
 
-    let Some(atoms) = root.get_mut(OWNER_ATOMS_KEY).and_then(|v| v.as_object_mut()) else {
-        logger.step("桌面版状态里没有预期的 atom 段，跳过模型选择同步");
+    let Some(root_obj) = root.as_object_mut() else {
+        logger.step("桌面版状态结构异常，跳过模型选择同步");
         return;
     };
 
-    let entry = serde_json::json!({
-        "model": model,
-        "reasoningEffort": effort,
-        "serviceTier": serde_json::Value::Null,
-    });
+    // 遍历所有 owner atoms 段（signed-out / 具体账号 id 都可能存在）
+    let keys: Vec<String> = root_obj
+        .keys()
+        .filter(|k| k.starts_with(OWNER_ATOMS_PREFIX))
+        .cloned()
+        .collect();
 
-    match atoms.get_mut(RECENT_MODELS_ATOM) {
-        Some(serde_json::Value::Array(items)) => {
-            items.retain(|x| {
-                x.get("model").and_then(|m| m.as_str()) != Some(model)
-            });
-            items.insert(0, entry);
-            if items.len() > 20 {
-                items.truncate(20);
+    let mut updated = 0usize;
+    if keys.is_empty() {
+        // 全新安装或结构不同：按历史行为补一个 signed-out 段
+        let mut atoms = serde_json::Map::new();
+        upsert_recent_model(&mut atoms, model, effort);
+        root_obj.insert(
+            format!("{}:signed-out", OWNER_ATOMS_PREFIX),
+            serde_json::Value::Object(atoms),
+        );
+        updated = 1;
+    } else {
+        for key in &keys {
+            if let Some(atoms) = root_obj.get_mut(key).and_then(|v| v.as_object_mut()) {
+                upsert_recent_model(atoms, model, effort);
+                updated += 1;
             }
         }
-        Some(_) => {
-            atoms.insert(RECENT_MODELS_ATOM.to_string(), serde_json::json!([entry]));
-        }
-        None => {
-            atoms.insert(RECENT_MODELS_ATOM.to_string(), serde_json::json!([entry]));
-        }
+    }
+
+    if updated == 0 {
+        logger.step("桌面版状态里没有可用的 atom 段，跳过模型选择同步");
+        return;
     }
 
     let rendered = match serde_json::to_string(&root) {
@@ -1075,8 +1149,8 @@ fn sync_composer_selection(
         return;
     }
     logger.step(format!(
-        "已同步桌面版模型选择：{}（{}）",
-        model, effort
+        "已同步桌面版模型选择：{}（{}），共 {} 个身份段",
+        model, effort, updated
     ));
 }
 
@@ -1183,7 +1257,15 @@ pub fn run_switch(
     //    切回 GPT 时，模型名取「切到 DeepSeek 之前」记录的值（来自最近快照的 meta.json）
     let root = snapshot_root(backup_dir);
     let remembered = if kind == ModelKind::Gpt {
-        let found = remembered_gpt_config(&root);
+        // ① 优先「切到 DeepSeek 之前」记录的原值
+        let found = remembered_gpt_config(&root).or_else(|| {
+            // ② 记录缺失时，退而使用最近一次切到 ACC 时的模型名
+            last_acc_model(&root).map(|m| Remembered {
+                model: m,
+                provider: GPT_FALLBACK_PROVIDER.to_string(),
+                ..Default::default()
+            })
+        });
         if let Some(r) = &found {
             logger.step(format!(
                 "恢复到切换前的配置：{}（provider {}）",
@@ -1249,6 +1331,20 @@ pub fn run_switch(
     ));
     if merged.added_provider {
         logger.step(format!("将新增 [model_providers.{}]（不删除原有 provider）", merged.provider));
+    }
+    if merged.used_fallback_model {
+        logger.step(format!(
+            "⚠ 未找到切换前的 ACC 模型记录，暂用 {}；若不符合预期，请在 ChatGPT 里重新选择一次",
+            GPT_FALLBACK_MODEL
+        ));
+    }
+
+    // 目标配置与现状一致：无需关闭/备份/重启，只同步一次界面选择即可
+    if merged.text == current {
+        logger.step("config.toml 已是目标配置，跳过关闭与重启");
+        let effort = current_effort(&target);
+        sync_composer_selection(&target, &merged.model, &effort, &mut logger);
+        done!(true, true, merged.model, None);
     }
 
     // 3) 进程信息
@@ -1439,6 +1535,29 @@ fn remembered_gpt_config(root: &Path) -> Option<Remembered> {
     None
 }
 
+/// 最近一次切到 ACC 时实际使用的模型名（从快照 meta 的 to_model 取）。
+/// 用于「from_* 记录缺失」时避免直接掉到写死的常量。
+fn last_acc_model(root: &Path) -> Option<String> {
+    let entries = std::fs::read_dir(root).ok()?;
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs.iter().rev() {
+        let Some(meta) = read_meta(dir) else { continue };
+        if !meta.to_provider.eq_ignore_ascii_case(GPT_FALLBACK_PROVIDER) {
+            continue;
+        }
+        let m = meta.to_model.trim();
+        if !m.is_empty() && !is_provider_of(m) {
+            return Some(m.to_string());
+        }
+    }
+    None
+}
+
 /// 找某个 provider 上次切换完成时使用的推理档位（用于切回时恢复）
 fn remembered_effort_for(root: &Path, provider: &str) -> Option<String> {
     let entries = std::fs::read_dir(root).ok()?;
@@ -1538,6 +1657,9 @@ pub fn run_restore_snapshot(
     // 只改选择项，不整份覆盖 .codex-global-state.json（里面还有项目顺序等无关状态）。
     let effort = current_effort(&target);
     sync_composer_selection(&target, &model, &effort, &mut logger);
+
+    // 还原同样会产生新快照（还原前的当前配置），一并纳入数量上限
+    prune_snapshots(&root, &mut logger);
 
     let launch_ok = match codex::start_app(&app, &image, &mut logger) {
         Ok(()) => true,
@@ -1937,6 +2059,119 @@ experimental_bearer_token = "sk-test"
             "应使用记录的档位：\n{}",
             m2.text
         );
+    }
+
+    #[test]
+    fn sync_updates_all_owner_atom_sections() {
+        let dir = temp_dir();
+        let cfg = dir.join("config.toml");
+        std::fs::write(&cfg, RICH_CONFIG).unwrap();
+        let state = dir.join(".codex-global-state.json");
+        let one = r#"{"model":"gpt-6.2-sol","reasoningEffort":"high","serviceTier":null}"#;
+        let json = format!(
+            r#"{{"electron-owner-atoms:signed-out":{{"composer-recent-model-configurations-v1":[{one}]}},"electron-owner-atoms:acct-1":{{"composer-recent-model-configurations-v1":[{one}]}}}}"#
+        );
+        std::fs::write(&state, json).unwrap();
+
+        let mut sink = |_: String| {};
+        {
+            let mut logger = Logger::new(&mut sink);
+            sync_composer_selection(&cfg, "deepseek-flash", "none", &mut logger);
+        }
+
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+        for key in [
+            "electron-owner-atoms:signed-out",
+            "electron-owner-atoms:acct-1",
+        ] {
+            let arr = v[key]["composer-recent-model-configurations-v1"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{key} 缺少 atom"));
+            assert_eq!(arr[0]["model"], "deepseek-flash", "{key} 未同步");
+            assert_eq!(arr[0]["reasoningEffort"], "none", "{key} 档位未同步");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_saves_current_config_with_meta() {
+        let dir = temp_dir();
+        let cfg = dir.join("config.toml");
+        std::fs::write(&cfg, RICH_CONFIG).unwrap();
+        let root = snapshot_root(&dir.join("backup"));
+        let meta = SnapshotMeta {
+            created: "t".into(),
+            from_model: "gpt-6.2-sol".into(),
+            from_provider: "acc".into(),
+            from_catalog: String::new(),
+            from_effort: String::new(),
+            from_desktop_efforts: String::new(),
+            to_model: "deepseek-flash".into(),
+            to_provider: "deepseek".into(),
+            to_effort: String::new(),
+            files: Vec::new(),
+            app_version: String::new(),
+        };
+        let mut sink = |_: String| {};
+        let snap = {
+            let mut logger = Logger::new(&mut sink);
+            backup_before_switch(&cfg, &root, &meta, &mut logger).unwrap()
+        };
+
+        std::fs::write(
+            &cfg,
+            "model = \"deepseek-flash\"\nmodel_provider = \"deepseek\"\n",
+        )
+        .unwrap();
+        {
+            let mut logger = Logger::new(&mut sink);
+            restore_from_snapshot(&snap, &cfg, &root, &mut logger).unwrap();
+        }
+
+        let all = list_snapshots(&root);
+        assert_eq!(all.len(), 2, "还原前应另存一份");
+        let pre = all
+            .iter()
+            .find(|s| s.stamp != snap.file_name().unwrap().to_string_lossy())
+            .expect("应能找到还原前另存的快照");
+        assert!(
+            pre.files.iter().any(|f| f == "meta.json"),
+            "还原前另存的快照应写入 meta.json，实际：{:?}",
+            pre.files
+        );
+        assert_eq!(pre.from_model, "deepseek-flash", "应记录还原前的模型");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn last_acc_model_reads_latest_acc_snapshot() {
+        let dir = temp_dir();
+        let root = snapshot_root(&dir.join("backup"));
+        std::fs::create_dir_all(&root).unwrap();
+        let mk = |name: &str, to_provider: &str, to_model: &str| {
+            let d = root.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            let meta = SnapshotMeta {
+                created: name.into(),
+                from_model: String::new(),
+                from_provider: String::new(),
+                from_catalog: String::new(),
+                from_effort: String::new(),
+                from_desktop_efforts: String::new(),
+                to_model: to_model.into(),
+                to_provider: to_provider.into(),
+                to_effort: String::new(),
+                files: Vec::new(),
+                app_version: String::new(),
+            };
+            write_meta(&d, &meta).unwrap();
+        };
+        mk("20260101_000000", "acc", "gpt-6.1-sol");
+        mk("20260102_000000", "deepseek", "deepseek-flash");
+
+        assert_eq!(last_acc_model(&root).as_deref(), Some("gpt-6.1-sol"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

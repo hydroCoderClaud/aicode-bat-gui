@@ -362,16 +362,105 @@ fn restore_from_backup(
 
 // ── 进程控制（Windows）──────────────────────────────────────────────────────
 
+// Win32 进程快照：判断「进程是否存在」只需要毫秒级，不能用 PowerShell。
+#[cfg(windows)]
+mod win_proc {
+    #[repr(C)]
+    pub struct ProcessEntry32W {
+        pub dw_size: u32,
+        pub cnt_usage: u32,
+        pub th32_process_id: u32,
+        pub th32_default_heap_id: usize,
+        pub th32_module_id: u32,
+        pub cnt_threads: u32,
+        pub th32_parent_process_id: u32,
+        pub pc_pri_class_base: i32,
+        pub dw_flags: u32,
+        pub sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dwflags: u32, th32processid: u32) -> isize;
+        fn Process32FirstW(snapshot: isize, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: isize, entry: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+
+    /// 列出指定镜像名的所有 pid；失败返回 None，由调用方回退到 tasklist。
+    pub fn pids(image: &str) -> Option<Vec<u32>> {
+        let mut out = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == 0 || snap == -1 {
+                return None;
+            }
+            let mut entry: ProcessEntry32W = std::mem::zeroed();
+            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            let mut ok = Process32FirstW(snap, &mut entry) != 0;
+            while ok {
+                let len = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                let exe = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
+                if exe.eq_ignore_ascii_case(image) {
+                    out.push(entry.th32_process_id);
+                }
+                ok = Process32NextW(snap, &mut entry) != 0;
+            }
+            CloseHandle(snap);
+        }
+        Some(out)
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn process_running(image: &str) -> bool {
-    process_pids(image).map(|p| !p.is_empty()).unwrap_or(false)
+    // 快路径：Win32 快照，微秒级，适合放在轮询里
+    if let Some(pids) = win_proc::pids(image) {
+        return !pids.is_empty();
+    }
+    // 兜底：快照不可用时才走 tasklist（仍不启 PowerShell）
+    match Command::new("tasklist")
+        .args(["/FI", &format!("IMAGENAME eq {}", image), "/FO", "CSV", "/NH"])
+        .output()
+    {
+        Ok(out) => String::from_utf8_lossy(&out.stdout)
+            .to_lowercase()
+            .contains(&image.to_lowercase()),
+        Err(_) => false,
+    }
+}
+
+/// 镜像名校验：只允许常见字符，避免拼进 PowerShell 时被注入。
+#[cfg(windows)]
+fn sanitize_image_name(image: &str) -> Result<String, String> {
+    let s = image.trim();
+    if s.is_empty() {
+        return Err("进程名不能为空".to_string());
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err(format!("进程名包含不支持的字符：{}", s));
+    }
+    Ok(s.to_string())
 }
 
 /// 返回该镜像名下所有进程的 (pid, 启动时间)。
 /// 用启动时间来区分「旧实例」和「系统自动拉起的新实例」。
+/// 注意：会启动一次 PowerShell 取启动时间，只应在切换收尾时调用一次，
+/// 不能放进轮询（轮询请用 process_running）。
 #[cfg(windows)]
 pub(crate) fn process_pids(image: &str) -> Result<Vec<(u32, Option<std::time::SystemTime>)>, String> {
     use std::collections::HashMap;
+
+    let image = sanitize_image_name(image)?;
 
     let filter = format!("IMAGENAME eq {}", image);
     let out = Command::new("tasklist")
@@ -380,29 +469,17 @@ pub(crate) fn process_pids(image: &str) -> Result<Vec<(u32, Option<std::time::Sy
         .map_err(|e| format!("执行 tasklist 失败：{}", e))?;
     let text = String::from_utf8_lossy(&out.stdout);
 
-    let mut pids: Vec<u32> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if !line.starts_with('"') {
-            continue;
-        }
-        // CSV： "img","pid","session","sess#","mem"
-        let cols: Vec<&str> = line.split("\",\"").collect();
-        if cols.len() < 2 {
-            continue;
-        }
-        let pid_field = cols[1].trim_matches('"');
-        if let Ok(pid) = pid_field.parse::<u32>() {
-            pids.push(pid);
-        }
-    }
+    let pids = parse_tasklist_pids(&text);
     if pids.is_empty() {
         return Ok(Vec::new());
     }
 
     // 拿启动时间：用 PowerShell（wmic 在新系统已被移除）
     let mut starts: HashMap<u32, Option<std::time::SystemTime>> = HashMap::new();
-    let name = image.trim_end_matches(".exe").trim_end_matches(".EXE");
+    let name = image
+        .strip_suffix(".exe")
+        .or_else(|| image.strip_suffix(".EXE"))
+        .unwrap_or(&image);
     let ps_cmd = format!(
         "Get-Process -Name '{}' -ErrorAction SilentlyContinue | ForEach-Object {{ \
          $_.Id.ToString() + '|' + $_.StartTime.ToUniversalTime().ToString('o') }}",
@@ -427,7 +504,30 @@ pub(crate) fn process_pids(image: &str) -> Result<Vec<(u32, Option<std::time::Sy
     Ok(result)
 }
 
+/// 解析 `tasklist /FO CSV /NH` 的输出，取出 pid。
+/// 单独拆出来便于单元测试；无匹配时 tasklist 会输出 INFO 行，这里自然忽略。
+#[cfg(windows)]
+fn parse_tasklist_pids(text: &str) -> Vec<u32> {
+    let mut pids = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.starts_with('"') {
+            continue;
+        }
+        // CSV： "img","pid","session","sess#","mem"
+        let cols: Vec<&str> = line.split("\",\"").collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        if let Ok(pid) = cols[1].trim_matches('"').parse::<u32>() {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
 /// 解析 PowerShell `ToString('o')` 的时间，形如 2026-12-11T00:06:17.1234567Z
+#[cfg(windows)]
 fn parse_iso_time(raw: &str) -> Option<std::time::SystemTime> {
     let raw = raw.trim().trim_end_matches('Z');
     let (date, time) = raw.split_once('T')?;
@@ -448,6 +548,7 @@ fn parse_iso_time(raw: &str) -> Option<std::time::SystemTime> {
     Some(std::time::UNIX_EPOCH + Duration::from_secs(secs as u64))
 }
 
+#[cfg(windows)]
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -862,6 +963,44 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("codex-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parses_tasklist_csv_rows() {
+        let text = "\"ChatGPT.exe\",\"1234\",\"Console\",\"1\",\"10,000 K\"\r\n\
+                    \"ChatGPT.exe\",\"5678\",\"Console\",\"1\",\"9 K\"\r\n";
+        assert_eq!(parse_tasklist_pids(text), vec![1234, 5678]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ignores_tasklist_info_lines() {
+        let text = "INFO: No tasks are running which match the specified criteria.\r\n";
+        assert!(parse_tasklist_pids(text).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parses_iso_time_to_epoch() {
+        let t = parse_iso_time("1970-01-02T00:00:00.0000000Z").expect("应能解析");
+        assert_eq!(
+            t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+            86_400
+        );
+        assert!(parse_iso_time("garbage").is_none());
+        assert!(parse_iso_time("").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_unsafe_image_names() {
+        assert!(sanitize_image_name("ChatGPT.exe").is_ok());
+        assert!(sanitize_image_name("Codex_v2.exe").is_ok());
+        // 单引号会破坏 PowerShell 语句，必须拒绝
+        assert!(sanitize_image_name("ChatGPT's.exe").is_err());
+        assert!(sanitize_image_name("a; rm -rf").is_err());
+        assert!(sanitize_image_name("   ").is_err());
     }
 
     #[test]
