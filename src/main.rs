@@ -1920,6 +1920,8 @@ impl LauncherApp {
                             continue;
                         };
                         ui_theme::card(column, |ui| {
+                            // 两卡等高：内容都低于此高度时底部对齐
+                            ui.set_min_height(232.0);
                             ui.heading(info.kind.label());
                             if info.kind.needs_template() {
                                 let file_name = info
