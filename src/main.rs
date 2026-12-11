@@ -2070,11 +2070,11 @@ impl LauncherApp {
                     );
                 });
                 if candidates.is_empty() {
-                    ui.label(egui::RichText::new("没有与当前端点不一致的会话").small().weak());
+                    ui.label(egui::RichText::new("没有与当前配置（provider + model）不一致的会话").small().weak());
                 } else {
                     ui.label(
                         egui::RichText::new(
-                            "勾选的会话会在下次切换时改成目标端点与模型；只处理端点不一致的会话（已经在目标端点上的保持不变），不动推理档位；写库前会备份 state_5.sqlite。",
+                            "勾选的会话会在下次切换时对齐目标 provider 与 model；只改 model / model_provider，不动推理档位；写库前会备份 state_5.sqlite。",
                         )
                         .size(12.0)
                         .weak(),
@@ -2359,10 +2359,11 @@ impl LauncherApp {
         let configured = self.config_mgr.data.global.codex_config_path.clone();
         let path = codex_model::resolve_config_path(&configured);
         let provider = codex_model::current_provider(&path);
-        self.codex_thread_candidates = if provider.is_empty() {
+        let model = codex_model::current_model(&configured).unwrap_or_default();
+        self.codex_thread_candidates = if provider.is_empty() || model.is_empty() {
             Vec::new()
         } else {
-            codex_threads::list_mismatched(&path, &provider)
+            codex_threads::list_mismatched(&path, &provider, &model)
         };
 
         // 勾选项里已经不存在的 id 清掉，避免计数虚高

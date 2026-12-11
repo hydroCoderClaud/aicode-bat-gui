@@ -177,14 +177,14 @@ Codex 把 provider 绑定在会话（thread）上：
 ### 3.9 旧会话迁移（可选，随切换执行）
 
 切换端点后，旧会话仍绑定原 provider，续聊会报 `supported API model names are …`。
-页面上的「⇄ 旧会话迁移（可选）」可以**勾选**需要跟随迁移的会话，随下一次切换一起处理。
+页面上的「旧会话迁移（可选）」可以**勾选**需要跟随迁移的会话，随下一次切换一起处理。
 
-- **列表来源**：`state_5.sqlite` 的 `threads` 表中 `model_provider` 与当前端点不一致、且未归档的会话
+- **列表来源**：`state_5.sqlite` 的 `threads` 表中 `model_provider` **或** `model` 与当前 config 不一致、且未归档的会话
 - **筛选**：可按 provider 过滤（`acc` / `openai` / `custom` …），「全选本页」只选当前筛选结果
 - **执行时机**：切换流程里「关闭 ChatGPT 之后、写入 `config.toml` 之前」
 - **写库前**：用 SQLite backup API 把 `state_5.sqlite` 备份到本次快照目录（能正确处理 WAL）
 - **只改** `model` 与 `model_provider`，**不动** `reasoning_effort`（实测会被客户端改写）
-- **端点已经一致的会话不会被改动**：避免把它原本的模型（如 `deepseek-v4-pro`）覆盖成目标默认模型
+- **跳过规则**：provider 和 model **都与目标一致**的会话保持原样；同 provider 但 model 不同的也会迁移
 - **失败处理**：迁移失败则中止切换并重新拉起 ChatGPT，`config.toml` 尚未改动
 - **不可撤销**：迁移后如需回退，用快照目录里的 `state_5.sqlite` 整库恢复（需关闭 ChatGPT）
 

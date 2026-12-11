@@ -28,10 +28,14 @@ pub fn db_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name("state_5.sqlite")
 }
 
-/// 列出 provider 与目标不一致的会话（排除已归档）。
+/// 列出 provider 或 model 与目标配置不一致的会话（排除已归档）。
 ///
 /// 只读；应用运行时也可以安全调用。数据库不存在或没有 `threads` 表时返回空列表。
-pub fn list_mismatched(config_path: &Path, target_provider: &str) -> Vec<ThreadEntry> {
+pub fn list_mismatched(
+    config_path: &Path,
+    target_provider: &str,
+    target_model: &str,
+) -> Vec<ThreadEntry> {
     let db = db_path(config_path);
     let Ok(conn) = rusqlite::Connection::open_with_flags(
         &db,
@@ -50,14 +54,15 @@ pub fn list_mismatched(config_path: &Path, target_provider: &str) -> Vec<ThreadE
                  FROM threads t
                  LEFT JOIN projects p ON p.id = t.project_id
                 WHERE t.archived = 0
-                  AND (t.model_provider IS NULL OR LOWER(t.model_provider) <> LOWER(?1))
+                  AND ((t.model_provider IS NULL OR LOWER(t.model_provider) <> LOWER(?1))
+                       OR COALESCE(t.model, '') <> ?2)
                 ORDER BY t.updated_at DESC
                 LIMIT 2000";
     let mut stmt = match conn.prepare(sql) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
-    let rows = stmt.query_map([target_provider], |r| {
+    let rows = stmt.query_map([target_provider, target_model], |r| {
         let project: String = {
             let name: String = r.get(2)?;
             let cwd: String = r.get(3)?;
@@ -138,12 +143,11 @@ pub fn migrate(
         .map(|_| "?")
         .collect::<Vec<_>>()
         .join(",");
-    // 只动「端点与目标不一致」的会话：已经在目标端点上的会话保持不变，
-    // 否则会把它的模型（例如 deepseek-v4-pro）覆盖成目标端点的默认模型。
+    // 只动 provider 或 model 任一项与目标不一致的会话；两者都一致才跳过。
     let sql = format!(
         "UPDATE threads SET model_provider = ?1, model = ?2 \
           WHERE id IN ({placeholders}) \
-            AND LOWER(COALESCE(model_provider, '')) <> LOWER(?1)"
+            AND (LOWER(COALESCE(model_provider, '')) <> LOWER(?1) OR COALESCE(model, '') <> ?2)"
     );
     let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 2);
     let provider = target_provider.to_string();
@@ -216,11 +220,13 @@ mod tests {
     fn lists_only_mismatched_and_unarchived() {
         let (dir, cfg) = temp_config();
         seed(&cfg);
-        let list = list_mismatched(&cfg, "deepseek");
-        assert_eq!(list.len(), 1, "只应列出未归档且 provider 不一致的会话");
-        assert_eq!(list[0].id, "a");
-        assert_eq!(list[0].provider, "acc");
-        assert_eq!(list[0].project, "演示工程", "应带上所属工程名");
+        let list = list_mismatched(&cfg, "deepseek", "deepseek-v4-pro");
+        assert_eq!(list.len(), 2, "应列出 provider 或 model 不一致的未归档会话");
+        assert_eq!(list[0].id, "b", "最近的同 provider/不同 model 会先列出");
+        assert_eq!(list[0].provider, "deepseek");
+        assert_eq!(list[1].id, "a");
+        assert_eq!(list[1].provider, "acc");
+        assert_eq!(list[1].project, "演示工程", "应带上所属工程名");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -268,17 +274,25 @@ mod tests {
     }
 
     #[test]
-    fn skips_threads_already_on_target_provider() {
+    fn skips_only_fully_aligned_threads() {
         let (dir, cfg) = temp_config();
         seed(&cfg);
-        // b 本来就在 deepseek 上（模型 deepseek-flash），不应被改动
-        let n = migrate(&cfg, "deepseek", "deepseek-v4-pro", &["b".to_string()]).unwrap();
-        assert_eq!(n, 0, "已在目标端点的会话不应被更新");
+        // b 已经完整匹配目标 deepseek / deepseek-flash，不应被改动
+        let n = migrate(&cfg, "deepseek", "deepseek-flash", &["b".to_string()]).unwrap();
+        assert_eq!(n, 0, "provider 和 model 都一致时不应被更新");
         let conn = rusqlite::Connection::open(db_path(&cfg)).unwrap();
         let model: String = conn
             .query_row("SELECT model FROM threads WHERE id='b'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(model, "deepseek-flash", "模型不应被覆盖");
+        assert_eq!(model, "deepseek-flash");
+
+        // provider 相同但 model 不同，也必须迁移到 config 的目标 model
+        let n = migrate(&cfg, "deepseek", "deepseek-v4-pro", &["b".to_string()]).unwrap();
+        assert_eq!(n, 1);
+        let model: String = conn
+            .query_row("SELECT model FROM threads WHERE id='b'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(model, "deepseek-v4-pro");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
