@@ -1963,6 +1963,46 @@ impl LauncherApp {
                             }
                             ui.add_space(4.0);
 
+                            if info.kind == codex_model::ModelKind::Deepseek {
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("Key").small().weak());
+                                    let eye = if self.codex_deepseek_key_visible {
+                                        "🙈"
+                                    } else {
+                                        "👁"
+                                    };
+                                    if ui
+                                        .small_button("💾")
+                                        .on_hover_text("保存 Key 到 config.deepseek.toml")
+                                        .clicked()
+                                    {
+                                        do_save_ds_key = true;
+                                    }
+                                    if ui
+                                        .small_button("🔄")
+                                        .on_hover_text("从模板重新读取")
+                                        .clicked()
+                                    {
+                                        do_reload_ds_key = true;
+                                    }
+                                    if ui
+                                        .small_button(eye)
+                                        .on_hover_text("显示/隐藏")
+                                        .clicked()
+                                    {
+                                        self.codex_deepseek_key_visible =
+                                            !self.codex_deepseek_key_visible;
+                                    }
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.codex_deepseek_key)
+                                            .password(!self.codex_deepseek_key_visible)
+                                            .hint_text("DeepSeek key")
+                                            .desired_width(ui.available_width()),
+                                    );
+                                });
+                            }
+
                             // 已在目标端点且关键项齐全：禁用按钮，避免重复关闭/重启
                             let is_current = self.codex_model_active == Some(info.kind);
                             let button_text = if is_current {
@@ -1994,53 +2034,6 @@ impl LauncherApp {
                         });
                     }
                 });
-
-                // ── DeepSeek Key ─────────────────────────────────────────
-                ui.add_space(ui_theme::SPACE_4);
-                ui_theme::card(ui, |ui| {
-                    ui_theme::section_title(ui, "DeepSeek Key");
-                    ui_theme::hint(
-                        ui,
-                        "写入 config.deepseek.toml 的 experimental_bearer_token；下次切到 DeepSeek 时生效。",
-                    );
-                    ui.add_space(ui_theme::SPACE_2);
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.codex_deepseek_key)
-                                .password(!self.codex_deepseek_key_visible)
-                                .hint_text("sk-...")
-                                .desired_width(420.0),
-                        );
-                        let eye = if self.codex_deepseek_key_visible { "🙈" } else { "👁" };
-                        if ui.small_button(eye).on_hover_text("显示/隐藏").clicked() {
-                            self.codex_deepseek_key_visible = !self.codex_deepseek_key_visible;
-                        }
-                        if ui.small_button("📋").on_hover_text("复制").clicked() {
-                            let k = self.codex_deepseek_key.clone();
-                            ui.output_mut(|o| o.copied_text = k);
-                        }
-                        if ui
-                            .button("💾 保存")
-                            .on_hover_text("写入 config.deepseek.toml（自动备份为 .toml.bak）")
-                            .clicked()
-                        {
-                            do_save_ds_key = true;
-                        }
-                        if ui
-                            .small_button("🔄 读取")
-                            .on_hover_text("从模板重新读取")
-                            .clicked()
-                        {
-                            do_reload_ds_key = true;
-                        }
-                    });
-                    if let Ok(p) = codex_model::resolve_template(codex_model::ModelKind::Deepseek)
-                    {
-                        ui.add_space(ui_theme::SPACE_1);
-                        ui_theme::hint(ui, &format!("模板：{}", p.display()));
-                    }
-                });
-                ui.add_space(ui_theme::SPACE_4);
 
                 ui_theme::hint(
                     ui,
