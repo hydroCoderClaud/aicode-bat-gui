@@ -891,10 +891,16 @@ impl LauncherApp {
                         {
                             self.codex_keys_visible = !self.codex_keys_visible;
                         }
+                        let auth_path = codex::resolve_auth_path(
+                            &self.config_mgr.data.global.codex_auth_path,
+                        );
                         ui.label(
-                            egui::RichText::new("（只读，来自 auth.json）")
-                                .small()
-                                .weak(),
+                            egui::RichText::new(format!(
+                                "（只读，来自 {}）",
+                                auth_path.display()
+                            ))
+                            .small()
+                            .weak(),
                         );
                     } else if !self.codex_current_key_err.is_empty() {
                         ui.label(
@@ -913,15 +919,6 @@ impl LauncherApp {
                         do_read = true;
                     }
                 });
-                ui.label(
-                    egui::RichText::new(format!(
-                        "文件：{}",
-                        codex::resolve_auth_path(&self.config_mgr.data.global.codex_auth_path)
-                            .display()
-                    ))
-                    .small()
-                    .weak(),
-                );
                 });
                 ui.add_space(ui_theme::SPACE_4);
 
@@ -967,7 +964,9 @@ impl LauncherApp {
                         });
 
                     ui.add_space(6.0);
-                    egui::CollapsingHeader::new("Key 记录列表")
+                    egui::CollapsingHeader::new(
+                        "Key 记录列表（只存本机 launcher_config.json，仅用于查看/复制/填入「替换为 key」，不改 auth.json）",
+                    )
                         .default_open(true)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -1120,14 +1119,6 @@ impl LauncherApp {
                                         }
                                     });
                             }
-                            ui.label(
-                                egui::RichText::new(
-                                    "记录列表只保存在本机的 launcher_config.json 中，\
-                                     仅用于查看 / 复制 / 填入「替换为 key」，不会修改 auth.json",
-                                )
-                                .size(12.0)
-                                .weak(),
-                            );
                         });
                 });
                 });
@@ -1135,7 +1126,7 @@ impl LauncherApp {
                 ui.add_space(ui_theme::SPACE_4);
                 ui_theme::hint(
                     ui,
-                    "key 修改后会自动保存；上方记录列表只存本机，不会写入 auth.json。",
+                    "「替换为 key」修改后会自动保存到 launcher_config.json（不会写入 auth.json）。",
                 );
 
                 let can_start = !self.codex_running
