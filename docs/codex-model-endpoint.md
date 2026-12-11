@@ -201,3 +201,24 @@ send({"jsonrpc":"2.0","id":2,"method":"model/list",
       "params":{"modelProvider":"deepseek","cursor":None,"includeHidden":True,"limit":100}})
 # 读响应：模型名 + supportedReasoningEfforts
 ```
+
+#### 8.9 前端内存是否可改（2026-12-11 探测，结论：不可行）
+
+目标是只更新“推理档位”而不重启 UI。依次探测了渲染进程的三处可能位置：
+
+| 探测 | 方法 | 结果 |
+|---|---|---|
+| React fiber 全量 | `__codexRoot._internalRoot.current` 递归 1148 个节点，检查 `memoizedProps` / `memoizedState` 是否含 `enabled-reasoning-efforts`、`xhigh`、`persistent`、`enabledReasoningEfforts` | 0 命中 |
+| 从 DOM 回溯 hook 链 | 取 composer 模型 pill 的 `__reactFiber$`，向上 40 层组件、每层 80 个 hook，检查是否为档位数组 | 0 命中 |
+| React context | 60 个 context 的 `_currentValue` | 0 命中 |
+
+其他入口同样不可用：
+
+- `window.electronBridge` 只有通用 IPC（`sendMessageFromView`、文件拖拽、主题等），**没有设置接口**
+- asar 中不存在 `settings/update` 一类消息类型
+- 应用自带快捷键 `Ctrl+Shift+M`（`composer.openModelPicker`）确实能打开模型选择器，但列表里**只有模型、没有档位**
+
+因此允许池要么在主进程内存、要么在渲染进程的模块级闭包中，均需逆混淆，且随版本失效。
+**DOM 文本只是渲染结果，修改它不会改变状态。**
+
+结论：局部热更新不可行，整窗重启是唯一可靠路径（也是启动器当前实现）。
