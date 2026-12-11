@@ -1922,49 +1922,39 @@ impl LauncherApp {
                         ui_theme::card(column, |ui| {
                             ui.heading(info.kind.label());
                             if info.kind.needs_template() {
-                                if info.model.is_empty() {
-                                    ui.label(egui::RichText::new("模板未读取").small().weak());
+                                let file_name = info
+                                    .path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                let line = if info.model.is_empty() {
+                                    "模板未读取".to_string()
+                                } else if file_name.is_empty() {
+                                    format!("model：{}", info.model)
                                 } else {
-                                    ui.label(
-                                        egui::RichText::new(format!("model：{}", info.model)).small(),
-                                    );
-                                }
+                                    format!("model：{}（模板：{}）", info.model, file_name)
+                                };
+                                let resp =
+                                    ui.label(egui::RichText::new(line).small());
                                 if !info.path.as_os_str().is_empty() {
-                                    let file_name = info
-                                        .path
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| info.path.display().to_string());
-                                    ui.label(
-                                        egui::RichText::new(format!("模板：{}", file_name))
-                                            .small()
-                                            .weak(),
-                                    )
-                                    .on_hover_text(info.path.display().to_string());
+                                    resp.on_hover_text(info.path.display().to_string());
                                 }
                             } else {
-                                // ACC 不需要模板：保留两行占位，让两卡的按钮位置对齐
-                                ui.label(egui::RichText::new(" ").small());
                                 ui.label(
                                     egui::RichText::new("无需模板：自动恢复切换前的模型")
                                         .small()
                                         .weak(),
                                 );
                             }
-                            // 警告行也占位，保证左右卡片高度一致
-                            if info.warning.is_empty() {
-                                ui.label(egui::RichText::new(" ").small());
-                            } else {
+                            if !info.warning.is_empty() {
                                 ui.label(
                                     egui::RichText::new(format!("⚠ {}", info.warning))
                                         .small()
                                         .color(egui::Color32::from_rgb(200, 80, 40)),
                                 );
                             }
-                            ui.add_space(4.0);
 
                             if info.kind == codex_model::ModelKind::Deepseek {
-                                ui.add_space(2.0);
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new("Key").small().weak());
                                     let eye = if self.codex_deepseek_key_visible {
@@ -2001,6 +1991,9 @@ impl LauncherApp {
                                             .desired_width(ui.available_width()),
                                     );
                                 });
+                            } else {
+                                // 与 DeepSeek 的 Key 行等高，保证两卡按钮位置对齐
+                                ui.add_space(38.0);
                             }
 
                             // 已在目标端点且关键项齐全：禁用按钮，避免重复关闭/重启
