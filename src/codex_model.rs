@@ -1109,8 +1109,13 @@ fn write_config_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
     ))
 }
 
-/// 桌面版把「当前模型选择」存在这个状态文件的 atom 里。
-/// config.toml 的 model 只决定默认值，界面标签看的是这里，所以切换时要一起同步。
+/// 桌面版在 `.codex-global-state.json` 的 atom 里保存**最近使用过的**模型配置
+/// （`composer-recent-model-configurations-v1`，形如 [{model, reasoningEffort}]）。
+///
+/// 注意：它**不是**「当前选中」的唯一来源——实测当前模型（如 grok-4.7）并不会出现在这里，
+/// 真正决定新会话默认值的是 `config.toml` 的 model/provider，界面标签则由
+/// 「当前模型 id 能否在当前目录里解析出来」决定。这里写入的作用是把目标模型
+/// 放进最近使用列表，属于锦上添花，不能当作切换生效的依据。
 ///
 /// 注意：atom 的键带身份维度后缀（如 `electron-owner-atoms:signed-out`、
 /// `electron-owner-atoms:<account-id>`），不能写死某个后缀——否则登录后同步会静默失效。
