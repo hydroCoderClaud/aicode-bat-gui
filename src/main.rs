@@ -218,6 +218,10 @@ struct LauncherApp {
     codex_thread_selected:   std::collections::HashSet<String>,
     /// provider 过滤器（空 = 全部）
     codex_thread_filter:     String,
+    /// 按工程/标题搜索
+    codex_thread_query:      String,
+    /// 列表最多显示多少条（默认 10）
+    codex_thread_limit:      usize,
 }
 
 #[derive(Clone, Default)]
@@ -324,6 +328,8 @@ impl LauncherApp {
             codex_thread_candidates: Vec::new(),
             codex_thread_selected:   std::collections::HashSet::new(),
             codex_thread_filter:     String::new(),
+            codex_thread_query:      String::new(),
+            codex_thread_limit:      10,
         }
     }
 }
@@ -2022,37 +2028,45 @@ impl LauncherApp {
                 ui.add_space(6.0);
                 ui.separator();
                 let candidates = self.codex_thread_candidates.clone();
-                let mut providers: Vec<String> = candidates
+                let providers: Vec<String> = candidates
                     .iter()
                     .map(|t| t.provider.clone())
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
+                    .filter(|p| !p.is_empty())
                     .collect();
-                providers.retain(|p| !p.is_empty());
                 let mut filter = self.codex_thread_filter.clone();
                 if !filter.is_empty()
                     && !providers.iter().any(|p| p.eq_ignore_ascii_case(&filter))
                 {
                     filter.clear();
                 }
-                let visible: Vec<codex_threads::ThreadEntry> = candidates
-                    .iter()
-                    .filter(|t| filter.is_empty() || t.provider.eq_ignore_ascii_case(&filter))
-                    .cloned()
-                    .collect();
+                let mut query = self.codex_thread_query.clone();
+                let mut limit = self.codex_thread_limit.max(1);
                 let mut selected = self.codex_thread_selected.clone();
                 let mut refresh_now = false;
+
+                let total = candidates.len();
+                let matched: Vec<codex_threads::ThreadEntry> = candidates
+                    .iter()
+                    .filter(|t| filter.is_empty() || t.provider.eq_ignore_ascii_case(&filter))
+                    .filter(|t| {
+                        query.trim().is_empty()
+                            || t.title.contains(query.trim())
+                            || t.project.contains(query.trim())
+                            || t.id.contains(query.trim())
+                    })
+                    .cloned()
+                    .collect();
+                let visible: Vec<codex_threads::ThreadEntry> =
+                    matched.iter().take(limit).cloned().collect();
 
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("⇄ 旧会话迁移（可选）").strong());
                     ui.label(
-                        egui::RichText::new(format!(
-                            "已选 {} / 可迁移 {}",
-                            selected.len(),
-                            candidates.len()
-                        ))
-                        .small()
-                        .weak(),
+                        egui::RichText::new(format!("已选 {} / 可迁移 {}", selected.len(), total))
+                            .small()
+                            .weak(),
                     );
                 });
                 if candidates.is_empty() {
@@ -2073,7 +2087,7 @@ impl LauncherApp {
                             } else {
                                 filter.clone()
                             })
-                            .width(110.0)
+                            .width(100.0)
                             .show_ui(ui, |ui| {
                                 if ui
                                     .selectable_label(filter.is_empty(), "全部")
@@ -2083,16 +2097,44 @@ impl LauncherApp {
                                 }
                                 for p in &providers {
                                     if ui
-                                        .selectable_label(
-                                            filter.eq_ignore_ascii_case(p),
-                                            p.as_str(),
-                                        )
+                                        .selectable_label(filter.eq_ignore_ascii_case(p), p.as_str())
                                         .clicked()
                                     {
                                         filter = p.clone();
                                     }
                                 }
                             });
+                        ui.label(egui::RichText::new("显示").small().weak());
+                        egui::ComboBox::from_id_salt("codex_thread_limit")
+                            .selected_text(match limit {
+                                10 => "最近 10 条".to_string(),
+                                50 => "最近 50 条".to_string(),
+                                200 => "最近 200 条".to_string(),
+                                _ => "全部".to_string(),
+                            })
+                            .width(100.0)
+                            .show_ui(ui, |ui| {
+                                for n in [10usize, 50, 200, 2000] {
+                                    let label = if n == 2000 {
+                                        "全部".to_string()
+                                    } else {
+                                        format!("最近 {n} 条")
+                                    };
+                                    if ui.selectable_label(limit == n, label).clicked() {
+                                        limit = n;
+                                    }
+                                }
+                            });
+                        if ui.small_button("刷新").clicked() {
+                            refresh_now = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut query)
+                                .hint_text("按工程或标题筛选")
+                                .desired_width(220.0),
+                        );
                         if ui.small_button("全选本页").clicked() {
                             for t in &visible {
                                 selected.insert(t.id.clone());
@@ -2101,27 +2143,36 @@ impl LauncherApp {
                         if ui.small_button("清空").clicked() {
                             selected.clear();
                         }
-                        if ui.small_button("刷新").clicked() {
-                            refresh_now = true;
-                        }
                         ui.label(
-                            egui::RichText::new(format!("显示 {} 条", visible.len()))
-                                .small()
-                                .weak(),
+                            egui::RichText::new(format!(
+                                "匹配 {} 条，显示 {} 条",
+                                matched.len(),
+                                visible.len()
+                            ))
+                            .small()
+                            .weak(),
                         );
                     });
                     egui::ScrollArea::vertical()
                         .id_salt("codex_thread_candidates")
-                        .max_height(140.0)
+                        .max_height(150.0)
                         .show(ui, |ui| {
                             for t in &visible {
                                 let mut checked = selected.contains(&t.id);
+                                let project: String = if t.project.is_empty() {
+                                    "（无工程）".to_string()
+                                } else {
+                                    t.project.chars().take(16).collect()
+                                };
                                 let title: String = if t.title.is_empty() {
                                     t.id.chars().take(8).collect()
                                 } else {
-                                    t.title.chars().take(40).collect()
+                                    t.title.chars().take(36).collect()
                                 };
-                                let label = format!("{}  ·  {} / {}", title, t.provider, t.model);
+                                let label = format!(
+                                    "{} · {}  ·  {} / {}",
+                                    project, title, t.provider, t.model
+                                );
                                 if ui
                                     .checkbox(&mut checked, egui::RichText::new(label).small())
                                     .changed()
@@ -2137,6 +2188,8 @@ impl LauncherApp {
                 }
 
                 self.codex_thread_filter = filter;
+                self.codex_thread_query = query;
+                self.codex_thread_limit = limit;
                 self.codex_thread_selected = selected;
                 if refresh_now {
                     self.refresh_codex_thread_candidates();

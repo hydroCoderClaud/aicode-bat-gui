@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 pub struct ThreadEntry {
     pub id: String,
     pub title: String,
+    /// 所属工程名（`projects.name`；没有则退回 cwd 的末级目录）
+    pub project: String,
     pub provider: String,
     pub model: String,
     pub updated: String,
@@ -38,27 +40,43 @@ pub fn list_mismatched(config_path: &Path, target_provider: &str) -> Vec<ThreadE
         return Vec::new();
     };
 
-    let sql = "SELECT id,
-                      COALESCE(NULLIF(title, ''), NULLIF(first_user_message, ''), ''),
-                      COALESCE(model_provider, ''),
-                      COALESCE(model, ''),
-                      datetime(updated_at, 'unixepoch', 'localtime')
-                 FROM threads
-                WHERE archived = 0
-                  AND (model_provider IS NULL OR LOWER(model_provider) <> LOWER(?1))
-                ORDER BY updated_at DESC
-                LIMIT 500";
+    let sql = "SELECT t.id,
+                      COALESCE(NULLIF(t.title, ''), NULLIF(t.first_user_message, ''), ''),
+                      COALESCE(p.name, ''),
+                      COALESCE(t.cwd, ''),
+                      COALESCE(t.model_provider, ''),
+                      COALESCE(t.model, ''),
+                      datetime(t.updated_at, 'unixepoch', 'localtime')
+                 FROM threads t
+                 LEFT JOIN projects p ON p.id = t.project_id
+                WHERE t.archived = 0
+                  AND (t.model_provider IS NULL OR LOWER(t.model_provider) <> LOWER(?1))
+                ORDER BY t.updated_at DESC
+                LIMIT 2000";
     let mut stmt = match conn.prepare(sql) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
     let rows = stmt.query_map([target_provider], |r| {
+        let project: String = {
+            let name: String = r.get(2)?;
+            let cwd: String = r.get(3)?;
+            if name.trim().is_empty() {
+                cwd.rsplit(['\\', '/'])
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                name
+            }
+        };
         Ok(ThreadEntry {
             id: r.get(0)?,
             title: r.get(1)?,
-            provider: r.get(2)?,
-            model: r.get(3)?,
-            updated: r.get(4)?,
+            project,
+            provider: r.get(4)?,
+            model: r.get(5)?,
+            updated: r.get(6)?,
         })
     });
     match rows {
@@ -162,13 +180,17 @@ mod tests {
                 model_provider TEXT,
                 reasoning_effort TEXT,
                 archived INTEGER DEFAULT 0,
-                updated_at INTEGER
-            );",
+                updated_at INTEGER,
+                project_id TEXT,
+                cwd TEXT
+            );
+            CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT);
+            INSERT INTO projects (id, name) VALUES ('p1', '演示工程');",
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO threads (id,title,model,model_provider,archived,updated_at)
-             VALUES ('a','会话A','gpt-6.2-sol','acc',0,100)",
+            "INSERT INTO threads (id,title,model,model_provider,archived,updated_at,project_id,cwd)
+             VALUES ('a','会话A','gpt-6.2-sol','acc',0,100,'p1','C:\\work\\demo')",
             [],
         )
         .unwrap();
@@ -194,6 +216,7 @@ mod tests {
         assert_eq!(list.len(), 1, "只应列出未归档且 provider 不一致的会话");
         assert_eq!(list[0].id, "a");
         assert_eq!(list[0].provider, "acc");
+        assert_eq!(list[0].project, "演示工程", "应带上所属工程名");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
