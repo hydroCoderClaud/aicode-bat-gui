@@ -2024,7 +2024,20 @@ impl LauncherApp {
                                     let desc = if snap.from_model.is_empty() {
                                         snap.stamp.clone()
                                     } else {
-                                        format!("{}  ·  {} → {}", snap.stamp, snap.from_model, snap.to_model)
+                                        format!(
+                                            "{}  ·  {}  →  {}",
+                                            snap.stamp,
+                                            codex_model::snapshot_side_label(
+                                                &snap.from_provider,
+                                                &snap.from_model,
+                                                &snap.from_effort
+                                            ),
+                                            codex_model::snapshot_side_label(
+                                                &snap.to_provider,
+                                                &snap.to_model,
+                                                &snap.to_effort
+                                            )
+                                        )
                                     };
                                     ui.label(egui::RichText::new(desc).monospace().small());
                                     if ui

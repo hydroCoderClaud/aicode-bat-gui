@@ -84,6 +84,11 @@ pub struct Snapshot {
     /// 切换前后的模型名（便于用户辨认该还原到哪一版）
     pub from_model: String,
     pub to_model: String,
+    /// 切换前后的 provider 与推理档位（界面上显示成「ACC · grok-4.7 · 低 → DeepSeek · …」）
+    pub from_provider: String,
+    pub to_provider: String,
+    pub from_effort: String,
+    pub to_effort: String,
     /// 备份里实际保存了哪些文件
     pub files: Vec<String>,
 }
@@ -448,7 +453,23 @@ pub fn list_snapshots(root: &Path) -> Vec<Snapshot> {
                     .as_ref()
                     .map(|m| m.from_model.clone())
                     .unwrap_or_default(),
-                to_model: meta.map(|m| m.to_model).unwrap_or_default(),
+                to_model: meta
+                    .as_ref()
+                    .map(|m| m.to_model.clone())
+                    .unwrap_or_default(),
+                from_provider: meta
+                    .as_ref()
+                    .map(|m| m.from_provider.clone())
+                    .unwrap_or_default(),
+                to_provider: meta
+                    .as_ref()
+                    .map(|m| m.to_provider.clone())
+                    .unwrap_or_default(),
+                from_effort: meta
+                    .as_ref()
+                    .map(|m| m.from_effort.clone())
+                    .unwrap_or_default(),
+                to_effort: meta.map(|m| m.to_effort).unwrap_or_default(),
                 files: std::fs::read_dir(&dir)
                     .map(|rd| {
                         rd.filter_map(|e| e.ok())
@@ -462,6 +483,46 @@ pub fn list_snapshots(root: &Path) -> Vec<Snapshot> {
         .collect();
     items.sort_by(|a, b| b.stamp.cmp(&a.stamp));
     items
+}
+
+/// 快照列表里一侧的展示文案：「ACC · grok-4.7 · 高」
+/// provider/模型/档位缺哪个就跳过哪个，全缺时返回空串。
+pub fn snapshot_side_label(provider: &str, model: &str, effort: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let p = provider.trim();
+    if !p.is_empty() {
+        parts.push(
+            match p.to_ascii_lowercase().as_str() {
+                "acc" | "gpt" => "ACC".to_string(),
+                "deepseek" => "DeepSeek".to_string(),
+                other => other.to_string(),
+            },
+        );
+    }
+    let m = model.trim();
+    if !m.is_empty() {
+        parts.push(m.to_string());
+    }
+    let e = effort.trim();
+    if !e.is_empty() {
+        parts.push(effort_label(e).to_string());
+    }
+    parts.join(" · ")
+}
+
+/// 档位名的中文短标签（与界面一致）
+fn effort_label(effort: &str) -> &str {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "none" => "无",
+        "low" => "轻度",
+        "medium" => "中",
+        "high" => "高",
+        "xhigh" => "很高",
+        "ultra" => "极高",
+        "max" => "Max",
+        "persistent" => "持续",
+        _ => effort,
+    }
 }
 
 /// 只保留最近 MAX_SNAPSHOTS 份
@@ -1638,7 +1699,11 @@ fn last_acc_model(root: &Path) -> Option<String> {
     None
 }
 
-/// 找某个 provider 上次切换完成时使用的推理档位（用于切回时恢复）
+/// 找某个 provider 上次**实际使用**的推理档位（用于切回时恢复）。
+///
+/// 取「离开该 provider 那一次快照」的 `from_effort`，因为那是它当时真实生效的值：
+/// 用户在界面里改过档位后再切走，这里才抓得到；而 `to_effort` 只是我们切进来时写的，
+/// 可能是一个过期的默认值（历史 bug 里曾把 ACC 的 max 带进 DeepSeek）。
 fn remembered_effort_for(root: &Path, provider: &str) -> Option<String> {
     let entries = std::fs::read_dir(root).ok()?;
     let mut dirs: Vec<PathBuf> = entries
@@ -1649,10 +1714,10 @@ fn remembered_effort_for(root: &Path, provider: &str) -> Option<String> {
     dirs.sort();
     for dir in dirs.iter().rev() {
         let Some(meta) = read_meta(dir) else { continue };
-        if !meta.to_provider.eq_ignore_ascii_case(provider) {
+        if !meta.from_provider.eq_ignore_ascii_case(provider) {
             continue;
         }
-        let e = meta.to_effort.trim();
+        let e = meta.from_effort.trim();
         if !e.is_empty() {
             return Some(e.to_string());
         }
@@ -1952,6 +2017,55 @@ experimental_bearer_token = "sk-test"
         assert!(back.text.contains("[projects.'c:\\workspace\\demo']"));
         assert!(back.text.contains("[mcp_servers.gitnexus]"));
         assert!(back.text.contains("[windows]"));
+    }
+
+    #[test]
+    fn snapshot_side_label_formats() {
+        assert_eq!(
+            snapshot_side_label("acc", "grok-4.7", "high"),
+            "ACC · grok-4.7 · 高"
+        );
+        assert_eq!(
+            snapshot_side_label("deepseek", "deepseek-flash", "none"),
+            "DeepSeek · deepseek-flash · 无"
+        );
+        assert_eq!(snapshot_side_label("", "", ""), "");
+        // 未知档位原样输出
+        assert_eq!(snapshot_side_label("acc", "x", "weird"), "ACC · x · weird");
+    }
+
+    #[test]
+    fn remembered_effort_uses_from_effort_of_leaving_snapshot() {
+        let dir = temp_dir();
+        let root = dir.join("snaps");
+        let snap = root.join("20260101_000000");
+        std::fs::create_dir_all(&snap).unwrap();
+        write_meta(
+            &snap,
+            &SnapshotMeta {
+                created: "20260101_000000".into(),
+                from_model: "deepseek-flash".into(),
+                from_provider: "deepseek".into(),
+                from_catalog: String::new(),
+                from_desktop_efforts: String::new(),
+                // 离开 DeepSeek 时实际生效的是 none
+                from_effort: "none".into(),
+                to_model: "grok-4.7".into(),
+                to_provider: "acc".into(),
+                // 但当时切进来时写的是 max —— 旧实现会错误地恢复这个
+                to_effort: "max".into(),
+                files: Vec::new(),
+                app_version: "test".into(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            remembered_effort_for(&root, "deepseek").as_deref(),
+            Some("none"),
+            "应取离开该 provider 时的实际档位，而不是切进来时写的默认值"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
