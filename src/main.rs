@@ -157,7 +157,7 @@ struct LauncherApp {
     #[cfg(windows)]
     tray_quit:      Arc<AtomicBool>,
     #[cfg(windows)]
-    tray_switch_tab: Arc<AtomicU8>,  // 0=无, 1=AICLI启动, 2=密码助手
+    tray_switch_tab: Arc<AtomicU8>,  // 0=无, 1=密码助手, 2=换 Key, 3=换模型
     // 密码助手
     keychain_mgr:       keychain::KeychainManager,
     kc_selected_id:     String,
@@ -263,7 +263,7 @@ impl LauncherApp {
             .unwrap_or_default();
 
         Self {
-            active_tab:     AppTab::ConfigManager,
+            active_tab:     AppTab::Keychain,
             config_mgr,
             selected_id,
             form,
@@ -2762,16 +2762,21 @@ impl eframe::App for LauncherApp {
                         use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
 
                         let menu = Menu::new();
-                        let item_launch = MenuItem::new("AICLI启动", true, None);
                         let item_keychain = MenuItem::new("密码助手", true, None);
+                        let item_codex = MenuItem::new("Codex 换 Key", true, None);
+                        let item_codex_model = MenuItem::new("Codex 换模型", true, None);
                         let item_quit = MenuItem::new("退出", true, None);
-                        let _ = menu.append(&item_launch);
                         let _ = menu.append(&item_keychain);
+                        let _ = menu.append(&item_codex);
+                        if ENABLE_CODEX_MODEL {
+                            let _ = menu.append(&item_codex_model);
+                        }
                         let _ = menu.append(&PredefinedMenuItem::separator());
                         let _ = menu.append(&item_quit);
 
-                        let launch_id = item_launch.id().clone();
                         let keychain_id = item_keychain.id().clone();
+                        let codex_id = item_codex.id().clone();
+                        let codex_model_id = item_codex_model.id().clone();
                         let quit_id = item_quit.id().clone();
 
                         // 用 set_event_handler 注册回调：窗口隐藏后 update() 不再被调用，
@@ -2790,14 +2795,20 @@ impl eframe::App for LauncherApp {
                         let quit_flag = self.tray_quit.clone();
                         let tab_flag = self.tray_switch_tab.clone();
                         tray_icon::menu::MenuEvent::set_event_handler(Some(move |event: tray_icon::menu::MenuEvent| {
-                            if event.id == launch_id {
+                            if event.id == keychain_id {
                                 tab_flag.store(1, Ordering::Relaxed);
                                 unsafe {
                                     ShowWindow(hwnd_val2, SW_SHOW);
                                     SetForegroundWindow(hwnd_val2);
                                 }
-                            } else if event.id == keychain_id {
+                            } else if event.id == codex_id {
                                 tab_flag.store(2, Ordering::Relaxed);
+                                unsafe {
+                                    ShowWindow(hwnd_val2, SW_SHOW);
+                                    SetForegroundWindow(hwnd_val2);
+                                }
+                            } else if event.id == codex_model_id {
+                                tab_flag.store(3, Ordering::Relaxed);
                                 unsafe {
                                     ShowWindow(hwnd_val2, SW_SHOW);
                                     SetForegroundWindow(hwnd_val2);
@@ -2825,8 +2836,9 @@ impl eframe::App for LauncherApp {
         // ── 托盘菜单切换标签页 ────────────────────────────────────────────
         #[cfg(windows)]
         match self.tray_switch_tab.swap(0, Ordering::Relaxed) {
-            1 => self.active_tab = AppTab::ConfigManager,
-            2 => self.active_tab = AppTab::Keychain,
+            1 => self.active_tab = AppTab::Keychain,
+            2 => self.active_tab = AppTab::Codex,
+            3 => self.active_tab = AppTab::CodexModel,
             _ => {}
         }
 
@@ -2863,11 +2875,6 @@ impl eframe::App for LauncherApp {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.selectable_value(
                             &mut self.active_tab,
-                            AppTab::ConfigManager,
-                            egui::RichText::new("AICLI 启动").text_style(egui::TextStyle::Body),
-                        );
-                        ui.selectable_value(
-                            &mut self.active_tab,
                             AppTab::Keychain,
                             egui::RichText::new("密码助手").text_style(egui::TextStyle::Body),
                         );
@@ -2883,6 +2890,11 @@ impl eframe::App for LauncherApp {
                                 egui::RichText::new("Codex 换模型").text_style(egui::TextStyle::Body),
                             );
                         }
+                        ui.selectable_value(
+                            &mut self.active_tab,
+                            AppTab::ConfigManager,
+                            egui::RichText::new("AICLI 启动").text_style(egui::TextStyle::Body),
+                        );
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
