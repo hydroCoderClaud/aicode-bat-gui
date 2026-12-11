@@ -189,8 +189,10 @@ struct LauncherApp {
     codex_thread_query:      String,
     /// 迁移目标端点（None = 自动取当前端点的另一端）
     codex_thread_target:     Option<codex_model::ModelKind>,
-    /// 列表最多显示多少条（默认 10）
-    codex_thread_limit:      usize,
+    /// 工程过滤（空 = 全部）
+    codex_thread_project:    String,
+    /// 列表分页（每页 10 行）
+    codex_thread_page:       usize,
 }
 
 #[derive(Clone, Default)]
@@ -299,7 +301,8 @@ impl LauncherApp {
             codex_thread_filter:     String::new(),
             codex_thread_query:      String::new(),
             codex_thread_target:     None,
-            codex_thread_limit:      10,
+            codex_thread_project:    String::new(),
+            codex_thread_page:       0,
         }
     }
 }
@@ -1848,18 +1851,18 @@ impl LauncherApp {
                     {
                         do_refresh = true;
                     }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "（来自 {}）",
+                            codex_model::resolve_config_path(
+                                &self.config_mgr.data.global.codex_config_path
+                            )
+                            .display()
+                        ))
+                        .small()
+                        .weak(),
+                    );
                 });
-                ui.label(
-                    egui::RichText::new(format!(
-                        "文件：{}",
-                        codex_model::resolve_config_path(
-                            &self.config_mgr.data.global.codex_config_path
-                        )
-                        .display()
-                    ))
-                    .small()
-                    .weak(),
-                );
                 });
                 ui.add_space(ui_theme::SPACE_4);
 
@@ -1953,9 +1956,9 @@ impl LauncherApp {
                     "只写入 model / model_provider / model_catalog_json / [model_providers.deepseek] / [desktop].enabled-reasoning-efforts，其余配置原样保留；切换前自动备份 4 个文件。",
                 );
 
-                // ── 会话迁移（可选）───────────────────────────────────────
+                // ── 会话迁移 / 还原（左右两栏）──────────────────────────────
                 ui.add_space(ui_theme::SPACE_4);
-                ui_theme::card(ui, |ui| {
+                let avail_w = ui.available_width();
                 let candidates = self.codex_thread_candidates.clone();
                 let providers: Vec<String> = candidates
                     .iter()
@@ -1964,16 +1967,29 @@ impl LauncherApp {
                     .into_iter()
                     .filter(|p| !p.is_empty())
                     .collect();
+                let projects: Vec<String> = candidates
+                    .iter()
+                    .map(|t| t.project.clone())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .filter(|p| !p.is_empty())
+                    .collect();
+
                 let mut filter = self.codex_thread_filter.clone();
                 if !filter.is_empty()
                     && !providers.iter().any(|p| p.eq_ignore_ascii_case(&filter))
                 {
                     filter.clear();
                 }
+                let mut project = self.codex_thread_project.clone();
+                if !project.is_empty() && !projects.iter().any(|p| p == &project) {
+                    project.clear();
+                }
                 let mut query = self.codex_thread_query.clone();
-                let mut limit = self.codex_thread_limit.max(1);
                 let mut selected = self.codex_thread_selected.clone();
+                let mut page = self.codex_thread_page;
                 let mut refresh_now = false;
+                let mut filters_changed = false;
                 let mut target = self.codex_thread_target.unwrap_or_else(|| {
                     match self.codex_model_active {
                         Some(codex_model::ModelKind::Gpt) => codex_model::ModelKind::Deepseek,
@@ -1986,239 +2002,333 @@ impl LauncherApp {
                 let matched: Vec<codex_threads::ThreadEntry> = candidates
                     .iter()
                     .filter(|t| filter.is_empty() || t.provider.eq_ignore_ascii_case(&filter))
+                    .filter(|t| project.is_empty() || t.project == project)
                     .filter(|t| {
                         query.trim().is_empty()
                             || t.title.contains(query.trim())
-                            || t.project.contains(query.trim())
                             || t.id.contains(query.trim())
                     })
                     .cloned()
                     .collect();
-                let visible: Vec<codex_threads::ThreadEntry> =
-                    matched.iter().take(limit).cloned().collect();
+                const PAGE_SIZE: usize = 10;
+                let pages = (matched.len() + PAGE_SIZE - 1) / PAGE_SIZE;
+                if page >= pages {
+                    page = pages.saturating_sub(1);
+                }
+                let start_idx = page * PAGE_SIZE;
+                let visible: Vec<codex_threads::ThreadEntry> = matched
+                    .iter()
+                    .skip(start_idx)
+                    .take(PAGE_SIZE)
+                    .cloned()
+                    .collect();
 
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("旧会话迁移（可选）").strong());
-                    ui.label(
-                        egui::RichText::new(format!("已选 {} / 共 {} 条", selected.len(), total))
-                            .small()
-                            .weak(),
-                    );
-                });
-                if candidates.is_empty() {
-                    ui.label(egui::RichText::new("没有可迁移的会话").small().weak());
-                } else {
-                    ui.label(
-                        egui::RichText::new(
-                            "勾选的会话会在下次切换时对齐目标 provider 与 model；只改 model / model_provider，不动推理档位；写库前会备份 state_5.sqlite。",
-                        )
-                        .size(12.0)
-                        .weak(),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("目标端点").small().weak());
-                        egui::ComboBox::from_id_salt("codex_thread_target")
-                            .selected_text(target.label())
-                            .width(100.0)
-                            .show_ui(ui, |ui| {
-                                for k in codex_model::ModelKind::ALL {
-                                    if ui.selectable_label(target == k, k.label()).clicked() {
-                                        target = k;
-                                        target_changed = true;
-                                    }
-                                }
-                            });
-                        ui.separator();
-                        ui.label(egui::RichText::new("provider").small().weak());
-                        egui::ComboBox::from_id_salt("codex_thread_filter")
-                            .selected_text(if filter.is_empty() {
-                                "全部".to_string()
-                            } else {
-                                filter.clone()
-                            })
-                            .width(100.0)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(filter.is_empty(), "全部")
-                                    .clicked()
-                                {
-                                    filter.clear();
-                                }
-                                for p in &providers {
-                                    if ui
-                                        .selectable_label(filter.eq_ignore_ascii_case(p), p.as_str())
-                                        .clicked()
-                                    {
-                                        filter = p.clone();
-                                    }
-                                }
-                            });
-                        ui.label(egui::RichText::new("显示").small().weak());
-                        egui::ComboBox::from_id_salt("codex_thread_limit")
-                            .selected_text(match limit {
-                                10 => "最近 10 条".to_string(),
-                                50 => "最近 50 条".to_string(),
-                                200 => "最近 200 条".to_string(),
-                                _ => "全部".to_string(),
-                            })
-                            .width(100.0)
-                            .show_ui(ui, |ui| {
-                                for n in [10usize, 50, 200, 2000] {
-                                    let label = if n == 2000 {
-                                        "全部".to_string()
-                                    } else {
-                                        format!("最近 {n} 条")
-                                    };
-                                    if ui.selectable_label(limit == n, label).clicked() {
-                                        limit = n;
-                                    }
-                                }
-                            });
-                        if ui.small_button("刷新").clicked() {
-                            refresh_now = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut query)
-                                .hint_text("按工程或标题筛选")
-                                .desired_width(220.0),
-                        );
-                        if ui.small_button("全选本页").clicked() {
-                            for t in &visible {
-                                selected.insert(t.id.clone());
-                            }
-                        }
-                        if ui.small_button("清空").clicked() {
-                            selected.clear();
-                        }
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "匹配 {} 条，显示 {} 条",
-                                matched.len(),
-                                visible.len()
-                            ))
-                            .small()
-                            .weak(),
-                        );
-                    });
-                    egui::ScrollArea::vertical()
-                        .id_salt("codex_thread_candidates")
-                        .max_height(150.0)
-                        .show(ui, |ui| {
-                            for t in &visible {
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2((avail_w * 0.64).max(420.0), 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui_theme::card(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    let mut checked = selected.contains(&t.id);
-                                    if ui.checkbox(&mut checked, "").changed() {
-                                        if checked {
-                                            selected.insert(t.id.clone());
-                                        } else {
-                                            selected.remove(&t.id);
-                                        }
-                                    }
-                                    let project: String = if t.project.is_empty() {
-                                        "（无工程）".to_string()
-                                    } else {
-                                        t.project.chars().take(16).collect()
-                                    };
-                                    let title: String = if t.title.is_empty() {
-                                        t.id.chars().take(8).collect()
-                                    } else {
-                                        t.title.chars().take(40).collect()
-                                    };
-                                    let text = format!(
-                                        "{}  \u{00b7}  {}  \u{00b7}  {} / {}",
-                                        project, title, t.provider, t.model
+                                    ui.label(egui::RichText::new("旧会话迁移（可选）").strong());
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "已选 {} / 共 {} 条",
+                                            selected.len(),
+                                            total
+                                        ))
+                                        .small()
+                                        .weak(),
                                     );
-                                    let resp = ui.add(
-                                        egui::Label::new(egui::RichText::new(text).small())
-                                            .sense(egui::Sense::click()),
-                                    );
-                                    if resp.hovered() {
-                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    }
-                                    if resp.clicked() {
-                                        if selected.contains(&t.id) {
-                                            selected.remove(&t.id);
+                                });
+                                ui_theme::hint(
+                                    ui,
+                                    "勾选的会话会在下次切换时对齐目标 provider 与 model；只改 model / model_provider，不动推理档位；写库前会备份 state_5.sqlite。",
+                                );
+                                ui.add_space(ui_theme::SPACE_2);
+
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("目标端点").small().weak());
+                                    egui::ComboBox::from_id_salt("codex_thread_target")
+                                        .selected_text(target.label())
+                                        .width(96.0)
+                                        .show_ui(ui, |ui| {
+                                            for k in codex_model::ModelKind::ALL {
+                                                if ui
+                                                    .selectable_label(target == k, k.label())
+                                                    .clicked()
+                                                {
+                                                    target = k;
+                                                    target_changed = true;
+                                                }
+                                            }
+                                        });
+                                    ui.label(egui::RichText::new("工程").small().weak());
+                                    egui::ComboBox::from_id_salt("codex_thread_project")
+                                        .selected_text(if project.is_empty() {
+                                            "全部".to_string()
                                         } else {
-                                            selected.insert(t.id.clone());
-                                        }
+                                            project.clone()
+                                        })
+                                        .width(120.0)
+                                        .show_ui(ui, |ui| {
+                                            if ui
+                                                .selectable_label(project.is_empty(), "全部")
+                                                .clicked()
+                                            {
+                                                project.clear();
+                                                filters_changed = true;
+                                            }
+                                            for p in &projects {
+                                                if ui
+                                                    .selectable_label(&project == p, p.as_str())
+                                                    .clicked()
+                                                {
+                                                    project = p.clone();
+                                                    filters_changed = true;
+                                                }
+                                            }
+                                        });
+                                    ui.label(egui::RichText::new("provider").small().weak());
+                                    egui::ComboBox::from_id_salt("codex_thread_filter")
+                                        .selected_text(if filter.is_empty() {
+                                            "全部".to_string()
+                                        } else {
+                                            filter.clone()
+                                        })
+                                        .width(96.0)
+                                        .show_ui(ui, |ui| {
+                                            if ui
+                                                .selectable_label(filter.is_empty(), "全部")
+                                                .clicked()
+                                            {
+                                                filter.clear();
+                                                filters_changed = true;
+                                            }
+                                            for p in &providers {
+                                                if ui
+                                                    .selectable_label(
+                                                        filter.eq_ignore_ascii_case(p),
+                                                        p.as_str(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    filter = p.clone();
+                                                    filters_changed = true;
+                                                }
+                                            }
+                                        });
+                                    if ui.small_button("刷新").clicked() {
+                                        refresh_now = true;
                                     }
                                 });
-                            }
-                        });
-                }
+                                ui.horizontal(|ui| {
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut query)
+                                            .hint_text("按标题筛选")
+                                            .desired_width(180.0),
+                                    );
+                                    if resp.changed() {
+                                        filters_changed = true;
+                                    }
+                                    if ui.small_button("全选本页").clicked() {
+                                        for t in &visible {
+                                            selected.insert(t.id.clone());
+                                        }
+                                    }
+                                    if ui.small_button("清空").clicked() {
+                                        selected.clear();
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "匹配 {} 条，第 {}/{} 页",
+                                            matched.len(),
+                                            if pages == 0 { 0 } else { page + 1 },
+                                            pages
+                                        ))
+                                        .small()
+                                        .weak(),
+                                    );
+                                });
+                                ui.add_space(ui_theme::SPACE_2);
+
+                                egui::ScrollArea::vertical()
+                                    .id_salt("codex_thread_candidates")
+                                    .max_height(300.0)
+                                    .show(ui, |ui| {
+                                        for t in &visible {
+                                            ui.horizontal(|ui| {
+                                                let mut checked = selected.contains(&t.id);
+                                                if ui.checkbox(&mut checked, "").changed() {
+                                                    if checked {
+                                                        selected.insert(t.id.clone());
+                                                    } else {
+                                                        selected.remove(&t.id);
+                                                    }
+                                                }
+                                                let project_name: String = if t.project.is_empty()
+                                                {
+                                                    "（无工程）".to_string()
+                                                } else {
+                                                    t.project.chars().take(14).collect()
+                                                };
+                                                let title: String = if t.title.is_empty() {
+                                                    t.id.chars().take(8).collect()
+                                                } else {
+                                                    t.title.chars().take(40).collect()
+                                                };
+                                                let text = format!(
+                                                    "{}  \u{00b7}  {}  \u{00b7}  {} / {}",
+                                                    project_name, title, t.provider, t.model
+                                                );
+                                                let resp = ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(text).small(),
+                                                    )
+                                                    .sense(egui::Sense::click()),
+                                                );
+                                                if resp.hovered() {
+                                                    ui.ctx().set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                                if resp.clicked() {
+                                                    if selected.contains(&t.id) {
+                                                        selected.remove(&t.id);
+                                                    } else {
+                                                        selected.insert(t.id.clone());
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    });
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(page > 0, egui::Button::new("上一页"))
+                                        .clicked()
+                                    {
+                                        page = page.saturating_sub(1);
+                                    }
+                                    if ui
+                                        .add_enabled(page + 1 < pages, egui::Button::new("下一页"))
+                                        .clicked()
+                                    {
+                                        page += 1;
+                                    }
+                                    if pages == 0 {
+                                        ui.label(
+                                            egui::RichText::new("没有匹配的会话").small().weak(),
+                                        );
+                                    }
+                                });
+                            });
+                        },
+                    );
+
+                    ui.add_space(ui_theme::SPACE_4);
+
+                    ui.allocate_ui_with_layout(
+                        egui::vec2((avail_w * 0.32).max(300.0), 460.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui_theme::card(ui, |ui| {
+                                ui_theme::section_title(
+                                    ui,
+                                    &format!(
+                                        "还原到切换前的配置（{} 份）",
+                                        self.codex_model_snapshots.len()
+                                    ),
+                                );
+                                ui_theme::hint(ui, "用备份覆盖 config.toml 并重启 ChatGPT");
+                                ui.add_space(ui_theme::SPACE_2);
+                                let snapshots = self.codex_model_snapshots.clone();
+                                if snapshots.is_empty() {
+                                    ui.label(egui::RichText::new("（还没有备份）").small().weak());
+                                } else {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("codex_model_snapshots")
+                                        .max_height(390.0)
+                                        .show(ui, |ui| {
+                                            for snap in snapshots.iter().take(20) {
+                                                if snap.from_model.is_empty() {
+                                                    ui.label(
+                                                        egui::RichText::new(&snap.stamp)
+                                                            .monospace()
+                                                            .small(),
+                                                    );
+                                                } else {
+                                                    let from = codex_model::snapshot_side_label(
+                                                        &snap.from_provider,
+                                                        &snap.from_model,
+                                                        &snap.from_effort,
+                                                    );
+                                                    let to = codex_model::snapshot_side_label(
+                                                        &snap.to_provider,
+                                                        &snap.to_model,
+                                                        &snap.to_effort,
+                                                    );
+                                                    let from: String =
+                                                        from.chars().take(28).collect();
+                                                    let to: String = to.chars().take(28).collect();
+                                                    ui.label(
+                                                        egui::RichText::new(format!("{}  →", from))
+                                                            .monospace()
+                                                            .small(),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(to)
+                                                            .monospace()
+                                                            .small()
+                                                            .color(ui.visuals().weak_text_color()),
+                                                    );
+                                                }
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(&snap.stamp)
+                                                            .small()
+                                                            .weak(),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if ui
+                                                                .add_enabled(
+                                                                    can_start,
+                                                                    egui::Button::new("还原"),
+                                                                )
+                                                                .on_hover_text(format!(
+                                                                    "{}\n包含：{}",
+                                                                    snap.dir.display(),
+                                                                    snap.files.join("、")
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                ask_restore =
+                                                                    Some(snap.stamp.clone());
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                                ui.add_space(ui_theme::SPACE_1);
+                                            }
+                                        });
+                                }
+                            });
+                        },
+                    );
+                });
 
                 self.codex_thread_filter = filter;
                 self.codex_thread_query = query;
-                self.codex_thread_limit = limit;
+                self.codex_thread_project = project;
+                self.codex_thread_page = if filters_changed { 0 } else { page };
                 self.codex_thread_selected = selected;
                 self.codex_thread_target = Some(target);
                 if refresh_now || target_changed {
                     self.refresh_codex_thread_candidates();
                 }
-                });
-                ui.add_space(ui_theme::SPACE_4);
-
-                // ── 还原到某次切换前的配置 ──────────────────────────────────
-                egui::CollapsingHeader::new(format!(
-                    "还原到切换前的配置（{} 份）",
-                    self.codex_model_snapshots.len()
-                ))
-                .default_open(false)
-                .show(ui, |ui| {
-                let snapshots = self.codex_model_snapshots.clone();
-                if snapshots.is_empty() {
-                    ui.label(egui::RichText::new("（还没有备份）").small().weak());
-                } else {
-                    ui.label(
-                        egui::RichText::new(
-                            "点「还原」会用该备份覆盖当前 config.toml、同步界面模型选择并重启 ChatGPT。",
-                        )
-                        .size(12.0)
-                        .weak(),
-                    );
-                    egui::ScrollArea::vertical()
-                        .id_salt("codex_model_snapshots")
-                        .max_height(140.0)
-                        .show(ui, |ui| {
-                            for snap in snapshots.iter().take(10) {
-                                ui.horizontal(|ui| {
-                                    let desc = if snap.from_model.is_empty() {
-                                        snap.stamp.clone()
-                                    } else {
-                                        format!(
-                                            "{}  ·  {}  →  {}",
-                                            snap.stamp,
-                                            codex_model::snapshot_side_label(
-                                                &snap.from_provider,
-                                                &snap.from_model,
-                                                &snap.from_effort
-                                            ),
-                                            codex_model::snapshot_side_label(
-                                                &snap.to_provider,
-                                                &snap.to_model,
-                                                &snap.to_effort
-                                            )
-                                        )
-                                    };
-                                    ui.label(egui::RichText::new(desc).monospace().small());
-                                    if ui
-                                        .add_enabled(can_start, egui::Button::new("还原"))
-                                        .on_hover_text(format!(
-                                            "目录：{}\n包含：{}",
-                                            snap.dir.display(),
-                                            snap.files.join("、")
-                                        ))
-                                        .clicked()
-                                    {
-                                        ask_restore = Some(snap.stamp.clone());
-                                    }
-                                });
-                            }
-                        });
-                }
-                    });
 
                 egui::CollapsingHeader::new("执行日志")
                     .default_open(false)
