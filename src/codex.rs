@@ -655,6 +655,72 @@ pub(crate) fn latest_process_start(image: &str) -> Option<std::time::SystemTime>
         .max()
 }
 
+// ── app-server（codex.exe app-server 子进程）─────────────────────────────────
+
+/// 列出 `codex.exe … app-server …` 的 pid。
+/// 只按镜像名会误伤用户自己开的 CLI，所以用命令行过滤。
+#[cfg(windows)]
+pub(crate) fn app_server_pids() -> Vec<u32> {
+    let script = "Get-CimInstance Win32_Process -Filter \"Name='codex.exe'\" \
+                  | Where-Object { $_.CommandLine -match 'app-server' } \
+                  | ForEach-Object { $_.ProcessId }";
+    let Some(out) = run_powershell(script) else {
+        return Vec::new();
+    };
+    out.lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .collect()
+}
+
+/// 杀掉（全部）app-server 子进程，并等待 Electron 把它重新拉起。
+///
+/// 返回 `(旧 pid 列表, 新 pid, 耗时)`；超时未重拉则返回错误（此时 UI 很可能已经不可用，
+/// 调用方应提示用户手动重启 ChatGPT）。
+#[cfg(windows)]
+pub(crate) fn restart_app_server(
+    logger: &mut Logger,
+) -> Result<(Vec<u32>, u32, Duration), String> {
+    let old = app_server_pids();
+    if old.is_empty() {
+        return Err("未找到正在运行的 app-server 进程".to_string());
+    }
+    logger.step(format!("正在重启 app-server（pid {}）…", join_pids(&old)));
+
+    for pid in &old {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .hide_console()
+            .output();
+    }
+
+    // 等待出现一个「不属于旧集合」的新 app-server
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(300));
+        let now = app_server_pids();
+        if let Some(fresh) = now.iter().find(|p| !old.contains(p)) {
+            let elapsed = started.elapsed();
+            logger.step(format!(
+                "✅ app-server 已自动重启（新 pid {}，耗时 {:.1}s）",
+                fresh,
+                elapsed.as_secs_f32()
+            ));
+            return Ok((old, *fresh, elapsed));
+        }
+    }
+
+    Err("30 秒内 app-server 没有被自动重启（UI 可能需要手动重开）".to_string())
+}
+
+#[cfg(windows)]
+fn join_pids(pids: &[u32]) -> String {
+    pids.iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// 在 `total` 时间内，要求进程「连续 `stable` 时长都不存在」才算真的退出。
 #[cfg(windows)]
 fn wait_gone_stable(image: &str, total: Duration, stable: Duration) -> bool {
@@ -1027,6 +1093,33 @@ mod tests {
         assert!(sanitize_image_name("ChatGPT's.exe").is_err());
         assert!(sanitize_image_name("a; rm -rf").is_err());
         assert!(sanitize_image_name("   ").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "manual live test: kills the running app-server and waits for Electron to respawn it"]
+    fn live_restart_app_server_probe() {
+        let before = app_server_pids();
+        println!("重启前 app-server pids: {before:?}");
+
+        let mut sink = |m: String| println!("  | {m}");
+        let result = {
+            let mut logger = Logger::new(&mut sink);
+            restart_app_server(&mut logger)
+        };
+
+        match result {
+            Ok((old, new, elapsed)) => {
+                println!("结果: 成功");
+                println!("  旧 pids: {old:?}");
+                println!("  新 pid : {new}");
+                println!("  耗时   : {:?}", elapsed);
+            }
+            Err(e) => {
+                println!("结果: 失败 -> {e}");
+                println!("  重启后 pids: {:?}", app_server_pids());
+            }
+        }
     }
 
     #[test]

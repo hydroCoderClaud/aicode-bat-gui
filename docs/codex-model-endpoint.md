@@ -107,3 +107,48 @@ sendRequest("model/list", { modelProvider: getThreadModelProvider(thread), ... }
 | 切完看起来没变化 | 在看旧会话；旧会话按自己的 provider 走 | 看新会话 |
 | 切 DeepSeek 后只有 2 个模型 | `model_catalog_json` 指向 `models.json`，顶掉其他目录 | 设计如此（不合并目录） |
 | 网关拉取 429/timeout/decode | 目录接口不可用/格式不兼容 | 用旧缓存；DeepSeek 用本地目录 |
+
+### 8. 能不能热切换（不关 ChatGPT 就换端点）
+
+**结论：不可行，不要尝试。** 以下为 2026-12-11 的实测记录。
+
+#### 8.1 app-server 是「临时模式」的 stdio 子进程
+
+- 进程树：`ChatGPT.exe` → node utility → `codex.exe … app-server`（stdio 传输）
+- `codex doctor`：`app-server not running (ephemeral mode)`
+- 因此 `codex app-server proxy --sock` 报错：
+  `failed to connect to C:\Users\<user>\.codex\app-server-control\app-server-control.sock`（该文件不存在）
+- app-server 本身支持 `--listen stdio://|unix://PATH|ws://IP:PORT`，但桌面版 spawn 时只给 stdio，外部拿不到 RPC 通道
+
+#### 8.2 杀掉 app-server，Electron 会自动重拉
+
+- 实测：`taskkill /F /PID <app-server>` 后 **约 1.8 秒**出现新 pid
+- UI 未关闭（进程数与主窗口都在），可继续使用
+- 但这只解决「进程重启」，不解决「配置由谁说了算」
+
+#### 8.3 外部改配置 + 重启 app-server：模型仍按界面走
+
+- 外部把 `config.toml` 的 `model` 改成 `grok-4.6`，只重启 app-server（1.8s）
+- 新建会话发送后，日志记录 `model=grok-4.7`（旧值）
+- 且 `config.toml` 在**创建会话的时刻**被写回 `grok-4.7`
+- 结论：**app-server 启动时确实重读了配置**（启动日志有 `ignoring unrecognized settings … config.toml`），
+  但**桌面版 UI 持有自己的模型选择，并在建会话时把它写回文件、随后按它下发**
+
+#### 8.4 制造「不一致的目录指针」会让 UI 进错误页
+
+- 在 `model_provider = "acc"` 状态下外部加入 `model_catalog_json` 指向只含 DeepSeek 模型的 `models.json`
+- 重启 app-server 后 UI 显示 `ChatGPT hit a snag / We couldn't load your account`
+- 还原配置并重启 app-server 后，点 `Retry` 即恢复
+- 说明：**目录与 provider 不一致属于危险状态**，切换时必须成对修改（启动器的合并写入正是这么做的）
+
+#### 8.5 结论与替代方案
+
+| 方案 | 可行性 | 说明 |
+|---|---|---|
+| 外部改文件 + 重启 app-server | ❌ | UI 内存状态覆盖文件，模型仍按界面 |
+| 通过 app-server RPC（`config/batchWrite`） | ❌ | 需要控制套接字，ephemeral 模式不提供 |
+| 让桌面版连接外部 app-server（`--listen ws://` + remote host） | 🔬 未验证 | 需摸清 host 注册与认证，收益仅为省一次窗口重启 |
+| **整窗重启（当前做法）** | ✅ | 唯一确定可靠的路径 |
+
+**实践建议**：切换端点仍走启动器「关闭 ChatGPT → 合并写入 → 重新拉起」；
+不要试图在 ChatGPT 打开时改配置——既不会生效，还可能让 UI 进入错误页。
