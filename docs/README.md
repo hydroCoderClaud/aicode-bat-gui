@@ -1,0 +1,7 @@
+# 文档索引
+
+技术细节文档都放在 `docs/` 下；`AGENTS.md` / `CLAUDE.md` 只保留约定与索引，`README.md` 面向用户。
+
+| 文档 | 内容 | 什么时候看 |
+|---|---|---|
+| [codex-model-endpoint.md](codex-model-endpoint.md) | Codex 的模型列表来源、推理档位交集、界面解析与兜底链、会话与端点绑定、切换时写入的键、排障速查 | 界面显示 `custom`、模型列表缺失、档位数异常、旧会话报 `supported API model names are …` |

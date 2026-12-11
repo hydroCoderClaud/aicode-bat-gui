@@ -31,6 +31,18 @@ cp target/release/aicode-bat-gui.exe exe/aicode-bat-gui.exe
 
 **重要**: `cargo build --release` 后必须复制到 `exe/` 目录。
 
+## 文档约定
+
+- **本文件（AGENTS.md / CLAUDE.md）只放约定与索引**：面向开发者的简短规则、目录职责、关键设计决策。
+  单条约 1–3 句，超过就抽成独立文档，不要在这里堆长文。
+- **技术细节放 `docs/<主题>.md`**：排障手册、协议/格式分析、外部行为实测结论等。
+  在对应条目里用相对链接指向它，例如 `[docs/codex-model-endpoint.md](docs/codex-model-endpoint.md)`。
+- **用户可见的功能说明放 `README.md`**：功能列表 + 常见问题入口；同样用链接指向 `docs/`。
+- 新增文档后，在 [`docs/README.md`](docs/README.md) 里补一行索引（一句话说明适用范围）。
+- 文档里的结论要能追溯到实测证据（命令、文件、日志），避免只写推测。
+
+当前文档索引见 [`docs/README.md`](docs/README.md)。
+
 ## Architecture
 
 ### Source Files (`src/`)
