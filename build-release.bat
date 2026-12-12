@@ -6,7 +6,7 @@ if %errorlevel% neq 0 (
     pause
     exit /b 1
 )
-copy /y target\release\aicode-bat-gui.exe exe\aicode-bat-gui.exe
+copy /y target\release\zysAITools.exe exe\zysAITools.exe
 echo.
-echo ✅ 编译并复制完成：exe\aicode-bat-gui.exe
+echo ✅ 编译并复制完成：exe\zysAITools.exe
 pause

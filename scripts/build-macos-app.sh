@@ -10,7 +10,7 @@ cd "$ROOT_DIR"
 
 APP_NAME="zysAITools"
 BUNDLE_ID="com.hydrocoderclaud.zysaitools"
-BINARY_NAME="aicode-bat-gui"
+BINARY_NAME="zysAITools"
 VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT

@@ -41,7 +41,7 @@ cargo build
 
 # Release 构建（必须复制到 exe/ 目录）
 cargo build --release
-cp target/release/aicode-bat-gui.exe exe/aicode-bat-gui.exe
+cp target/release/zysAITools.exe exe/zysAITools.exe
 ```
 
 ### macOS App
