@@ -136,6 +136,47 @@ def png_bytes(size, rows):
             + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
 
 
+ICONSET_SLOTS = {
+    "icon_16x16.png": 16,
+    "icon_32x32.png": 32,
+    "icon_128x128.png": 128,
+    "icon_256x256.png": 256,
+}
+
+
+def bgra_rows_to_rgba(rows):
+    """render() 产出的是 BMP 用的 BGRA；PNG 必须是 RGBA，否则红蓝互换。"""
+    out = []
+    for row in rows:
+        rgba = bytearray(len(row))
+        for i in range(0, len(row), 4):
+            b, g, r, a = row[i], row[i + 1], row[i + 2], row[i + 3]
+            rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3] = r, g, b, a
+        out.append(rgba)
+    return out
+
+
+def write_iconset(out_dir):
+    """输出 macOS .iconset（16/32/128/256 直接渲染，512/1024 由 256 放大）。
+
+    之后用 `iconutil -c icns <out_dir>` 生成 .icns。
+    """
+    import os
+    os.makedirs(out_dir, exist_ok=True)
+    for name, size in ICONSET_SLOTS.items():
+        rows = bgra_rows_to_rgba(render(size, 8 if size <= 48 else 4))
+        open(os.path.join(out_dir, name), "wb").write(png_bytes(size, rows))
+    # @2x 槽位
+    for name, size in (("icon_16x16@2x.png", 32), ("icon_32x32@2x.png", 64),
+                       ("icon_128x128@2x.png", 256), ("icon_256x256@2x.png", 512)):
+        rows = bgra_rows_to_rgba(render(size, 8 if size <= 48 else 4))
+        open(os.path.join(out_dir, name), "wb").write(png_bytes(size, rows))
+    # 512/1024 用 256 放大，避免纯 Python 渲染 4096² 采样
+    big = png_bytes(256, bgra_rows_to_rgba(render(256, 4)))
+    open(os.path.join(out_dir, "_src256.png"), "wb").write(big)
+    print(f"wrote {out_dir}")
+
+
 def main(out_ico, out_preview=None, sizes=None):
     sizes = sizes or SIZES
     payloads = []
@@ -161,7 +202,9 @@ def main(out_ico, out_preview=None, sizes=None):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 2 and sys.argv[2] == "tray":
+    if len(sys.argv) > 2 and sys.argv[2] == "iconset":
+        write_iconset(sys.argv[1])
+    elif len(sys.argv) > 2 and sys.argv[2] == "tray":
         main(sys.argv[1], None, [16, 20, 24, 32])
     else:
         main(sys.argv[1], None)
