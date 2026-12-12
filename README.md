@@ -1,6 +1,7 @@
-# aicode-bat-gui
+# zysAITools
 
-Windows 桌面 GUI 应用，用于管理和启动 Claude Code，并保存常用网站密码。
+跨平台桌面 GUI 工具箱（Windows 为主、macOS 可用）：启动 Claude Code、保存常用网站密码、
+切换 Codex 的 Key 与模型。仓库名/包名沿用历史代号 `aicode-bat-gui`。
 
 ## 功能
 
@@ -47,11 +48,11 @@ cp target/release/aicode-bat-gui.exe exe/aicode-bat-gui.exe
 
 ```bash
 chmod +x scripts/build-macos-app.sh
-./scripts/build-macos-app.sh
-open "dist/AICode BAT GUI.app"
+./scripts/build-macos-app.sh          # 构建 + 打包 + 安装到 /Applications
+./scripts/build-macos-app.sh --no-install   # 只产出到 dist/
 ```
 
-生成产物位于 `dist/AICode BAT GUI.app`。
+产物为 `dist/zysAITools.app`，默认安装到 `/Applications/zysAITools.app`（含图标与 ad-hoc 签名）。
 
 ### 项目结构
 

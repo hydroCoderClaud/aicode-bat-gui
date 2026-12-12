@@ -50,7 +50,13 @@ const ERROR_ALREADY_EXISTS: u32 = 183;
 ///
 /// 单实例唤醒靠 `FindWindowW(null, 标题)` 找本进程窗口，所以窗口标题与这里
 /// 必须保持一致 —— 全部引用这一个常量，避免改名时漏改导致重复启动无法唤醒。
-const APP_NAME: &str = "Codex 启动管理器";
+const APP_NAME: &str = "zysAITools";
+
+/// 数据目录名：`%AppData%/`（Windows）或 `~/Library/Application Support/`（macOS）下。
+const DATA_DIR_NAME: &str = "zysAITools";
+
+/// 曾用目录名（按顺序尝试）。启动时若新目录不存在，则把第一个存在的旧目录整目录迁移过来。
+const LEGACY_DATA_DIR_NAMES: [&str; 2] = ["zysAI1Tools", "aicode-bat-gui"];
 
 // ── 入口 ─────────────────────────────────────────────────────────────────────
 
@@ -68,7 +74,7 @@ fn main() -> eframe::Result {
     // 单实例检测：用命名 Mutex 确保只有一个实例运行
     #[cfg(windows)]
     {
-        let name: Vec<u16> = "Global\\aicode-bat-gui-single-instance\0".encode_utf16().collect();
+        let name: Vec<u16> = "Global\\zysAITools-single-instance\0".encode_utf16().collect();
         unsafe {
             let _handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
             if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -364,11 +370,11 @@ fn initial_working_directory(arg_dir: Option<String>, cwd: &str, saved_dir: &str
 }
 
 fn open_dir_signal_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("aicode-bat-gui-open-dir.txt")
+    std::env::temp_dir().join("zysAITools-open-dir.txt")
 }
 
 fn activate_signal_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("aicode-bat-gui-activate.flag")
+    std::env::temp_dir().join("zysAITools-activate.flag")
 }
 
 fn signal_existing_instance() {
@@ -393,9 +399,7 @@ impl Drop for SingleInstanceGuard {
 
 #[cfg(target_os = "macos")]
 fn ensure_macos_single_instance() -> Result<Option<SingleInstanceGuard>, String> {
-    let socket_dir = dirs::config_dir()
-        .map(|p| p.join("aicode-bat-gui"))
-        .unwrap_or_else(std::env::temp_dir);
+    let socket_dir = app_data_dir().unwrap_or_else(std::env::temp_dir);
     std::fs::create_dir_all(&socket_dir)
         .map_err(|e| format!("创建单实例目录失败：{}", e))?;
     let socket_path = socket_dir.join("instance.sock");
@@ -3465,6 +3469,54 @@ fn form_to_cfg(form: &EditForm) -> config::Config {
     }
 }
 
+/// 应用数据目录；首次运行时把旧版本目录整体迁移过来，避免升级后配置丢失。
+fn app_data_dir() -> Option<std::path::PathBuf> {
+    let base = dirs::config_dir()?;
+    Some(migrate_app_data_dir(&base))
+}
+
+fn migrate_app_data_dir(base: &std::path::Path) -> std::path::PathBuf {
+    let target = base.join(DATA_DIR_NAME);
+    if !target.exists() {
+        for name in LEGACY_DATA_DIR_NAMES {
+            let legacy = base.join(name);
+            if !legacy.is_dir() {
+                continue;
+            }
+            if std::fs::rename(&legacy, &target).is_ok() {
+                break;
+            }
+            // 跨卷等场景退化为「复制到临时目录 → 整体改名」，避免中途失败留下半个目标目录
+            let staging = base.join(format!("{}.migrating", DATA_DIR_NAME));
+            let _ = std::fs::remove_dir_all(&staging);
+            if copy_dir_all(&legacy, &staging).is_ok() && std::fs::rename(&staging, &target).is_ok() {
+                let _ = std::fs::remove_dir_all(&legacy);
+                break;
+            }
+            let _ = std::fs::remove_dir_all(&staging);
+            return legacy;
+        }
+    }
+    target
+}
+
+/// 递归复制目录；跳过 socket 之类既不是文件也不是目录的条目
+fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let out = dst.join(entry.file_name());
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            copy_dir_all(&path, &out)?;
+        } else if ft.is_file() {
+            std::fs::copy(&path, &out)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn resolve_config_path() -> String {
     let exe_dir = std::env::current_exe()
@@ -3472,8 +3524,7 @@ fn resolve_config_path() -> String {
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
         .unwrap_or_else(|| ".".into());
     let local = exe_dir.join("launcher_config.json");
-    let app_dir = dirs::config_dir()
-        .map(|p| p.join("aicode-bat-gui"))
+    let app_dir = app_data_dir()
         .unwrap_or_else(|| exe_dir.clone());
     let app_cfg = app_dir.join("launcher_config.json");
     let _ = std::fs::create_dir_all(&app_dir);
@@ -3493,7 +3544,7 @@ fn resolve_config_path() -> String {
 
 #[cfg(not(target_os = "macos"))]
 fn resolve_config_path() -> String {
-    // 优先级：exe 同目录（便携模式）→ %AppData%/aicode-bat-gui（安装模式）
+    // 优先级：exe 同目录（便携模式）→ %AppData%/zysAITools（安装模式）
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
@@ -3505,8 +3556,7 @@ fn resolve_config_path() -> String {
     }
 
     // 检查 AppData 中是否有现有配置（避免在 exe 目录创建新文件时丢失已有数据）
-    let app_dir = dirs::config_dir()
-        .map(|p| p.join("aicode-bat-gui"))
+    let app_dir = app_data_dir()
         .unwrap_or_else(|| exe_dir.clone());
     let app_cfg = app_dir.join("launcher_config.json");
     if app_cfg.exists() {
@@ -3530,8 +3580,7 @@ fn resolve_keychain_path() -> String {
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
         .unwrap_or_else(|| ".".into());
     let local_kc = exe_dir.join("keychain.json");
-    let app_dir = dirs::config_dir()
-        .map(|p| p.join("aicode-bat-gui"))
+    let app_dir = app_data_dir()
         .unwrap_or_else(|| exe_dir.clone());
     let app_kc = app_dir.join("keychain.json");
     let _ = std::fs::create_dir_all(&app_dir);
@@ -3563,8 +3612,7 @@ fn resolve_keychain_path() -> String {
     }
 
     // 检查 AppData 中是否有现有 keychain
-    let app_dir = dirs::config_dir()
-        .map(|p| p.join("aicode-bat-gui"))
+    let app_dir = app_data_dir()
         .unwrap_or_else(|| exe_dir.clone());
     let app_kc = app_dir.join("keychain.json");
     if app_kc.exists() {
@@ -3919,6 +3967,31 @@ fn is_leap(y: u64) -> bool {
 #[cfg(test)]
 mod ui_smoke_tests {
     use super::*;
+
+    #[test]
+    fn migrates_zys_ai_legacy_data_directory() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "zysAITools-migration-test-{}-{nonce}",
+            std::process::id()
+        ));
+        let legacy = base.join("zysAI1Tools");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("launcher_config.json"), b"{\"configs\":[]}").unwrap();
+
+        let target = migrate_app_data_dir(&base);
+
+        assert_eq!(target, base.join(DATA_DIR_NAME));
+        assert_eq!(
+            std::fs::read(target.join("launcher_config.json")).unwrap(),
+            b"{\"configs\":[]}"
+        );
+        assert!(!legacy.exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
 
     /// 在不需要真实窗口的情况下渲染一遍「Codex 换模型」tab，
     /// 用来提前发现布局代码在运行时的 panic。

@@ -112,9 +112,8 @@ warning: `aicode-bat-gui` (bin "aicode-bat-gui") generated 13 warnings
 
 ### 3.3 打包脚本与品牌
 
-`scripts/build-macos-app.sh` 里仍是旧名字 `AICode BAT GUI`（`APP_NAME`、`CFBundleName`、
-`CFBundleDisplayName`、`dist/AICode BAT GUI.app`），与窗口标题现在用的
-`Codex 启动管理器`（`main.rs` 的 `APP_NAME`）不一致；而且：
+`scripts/build-macos-app.sh` 的包名与窗口标题都取自 `APP_NAME`（现为 `zysAITools`），
+产物为 `dist/zysAITools.app`；而且：
 
 - 没有 `.icns`，`CFBundleIconFile` 未设置 → Dock 里是默认图标（窗口内图标仍用 `assets/app.ico` 解码）；
 - 未签名、未公证 → 首次打开要走「右键 → 打开」，或者 `xattr -d com.apple.quarantine`；
@@ -131,7 +130,7 @@ warning: `aicode-bat-gui` (bin "aicode-bat-gui") generated 13 warnings
 - 「更多」菜单里只剩 Windows 的「注册/卸载右键菜单」，macOS 上不再出现 Finder 相关项。
 
 如果之前已经在 Mac 上装过那个 workflow，它仍留在
-`~/Library/Services/Open in AICode BAT GUI.workflow`，需要手动删掉（删完在 Finder 里
+`~/Library/Services/Open in zysAITools.workflow`，需要手动删掉（删完在 Finder 里
 `killall Finder`，或等系统自己刷新服务缓存）。要恢复该功能，从 git 历史里找回这一版代码即可。
 
 ### 3.5 其它细节
@@ -140,9 +139,9 @@ warning: `aicode-bat-gui` (bin "aicode-bat-gui") generated 13 warnings
   `/System/Library/Fonts/Hiragino Sans GB.ttc`（等宽用 `Menlo.ttc`）。这两条路径缺失时
   会静默退到 egui 内置字体，中文会变方框——建议补一条 `/System/Library/Fonts/Supplemental/`
   或 `STHeiti` 的候选。
-- **单实例**：macOS 用 `~/Library/Application Support/aicode-bat-gui/instance.sock` 的
+- **单实例**：macOS 用 `~/Library/Application Support/zysAITools/instance.sock` 的
   `UnixListener`，与 Windows 的命名 Mutex 不等价但效果相同（已有陈旧 socket 会被删除重建）。
-- **配置目录**：macOS 是 `~/Library/Application Support/aicode-bat-gui/launcher_config.json`，
+- **配置目录**：macOS 是 `~/Library/Application Support/zysAITools/launcher_config.json`，
   首次启动会把 exe 同目录的 `launcher_config.json` 搬过去（`resolve_config_path` 的 macOS 分支）。
 - **密码库**：仍是明文 `keychain.json`，macOS 上没有接系统「钥匙串」——与 Windows 现状一致，
   不是回归，但「密码助手」这个名字在 mac 上容易让人误以为用了 Keychain。
@@ -159,7 +158,7 @@ cargo build --release
 
 # 2) 打 .app 并打开
 chmod +x scripts/build-macos-app.sh && ./scripts/build-macos-app.sh
-open "dist/AICode BAT GUI.app"
+open "dist/zysAITools.app"
 
 # 3) 逐项确认
 #    - 窗口能起、中文不是方框

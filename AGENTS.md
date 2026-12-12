@@ -4,7 +4,9 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 ## Project Overview
 
-`aicode-bat-gui` is a Windows desktop GUI application for managing Claude Code launch profiles and a local password vault. Users configure multiple profiles with different API endpoints, keys, and proxy settings, then launch Claude Code in a new terminal window with the correct environment variables injected.
+`zysAITools`（仓库/包名仍为 `aicode-bat-gui`）是一个桌面 GUI 工具箱：最初是 Claude Code 启动器，
+后来加入密码助手，现在主要用来切换 Codex 的 Key 与模型。用户配置多个 profile（不同端点、密钥、代理），
+在新终端里启动 Claude Code 并注入对应环境变量。
 
 ## Tech Stack
 
@@ -27,8 +29,8 @@ cargo build
 cargo build --release
 cp target/release/aicode-bat-gui.exe exe/aicode-bat-gui.exe
 
-# macOS: 构建 release → 打包 .app → 安装到 /Applications
-./tools/package_macos.sh
+# macOS: 构建 release → 打包 .app（含图标）→ 安装到 /Applications
+./scripts/build-macos-app.sh
 ```
 
 **重要**: `cargo build --release` 后必须复制到 `exe/` 目录。
@@ -62,7 +64,8 @@ cp target/release/aicode-bat-gui.exe exe/aicode-bat-gui.exe
 
 ### Config File (`launcher_config.json`)
 
-Persisted automatically. Location priority: exe directory (portable) → `%AppData%\aicode-bat-gui\` (installed).
+Persisted automatically. Location priority: exe directory (portable) → `%AppData%\zysAITools\` (installed).
+首次启动时若新目录不存在，会依次检查 `zysAI1Tools` 与 `aicode-bat-gui` 旧目录并整目录迁移（`app_data_dir()`）。
 
 Structure:
 ```json
@@ -77,7 +80,7 @@ Structure:
 
 ### Key Design Decisions
 
-- **Single instance**: 使用 Win32 命名 Mutex (`Global\aicode-bat-gui-single-instance`) 确保只运行一个实例，重复启动时激活已有窗口。
+- **Single instance**: 使用 Win32 命名 Mutex (`Global\zysAITools-single-instance`) 确保只运行一个实例，重复启动时激活已有窗口。
 - **System tray**: 关闭按钮隐藏窗口到托盘（`ShowWindow(SW_HIDE)`），而非退出程序。使用 `tray_icon::set_event_handler` 回调处理托盘事件（双击恢复、右键菜单退出），因为窗口隐藏后 egui 的 `update()` 不再被调用，轮询模式无法工作。
 - **Launch mechanism**: Windows 写 `.ps1`（`$env:` 赋值 + 命令）到 `%TEMP%`，用 `wt -d <dir> powershell -NoExit -File` 在新终端执行；macOS 写 `.command`（`export` + `exec zsh -i`）并 `open -a Terminal`。
 - **AICLI 只服务 Claude Code**: 启动命令固定为 `claude`，环境变量固定为 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` 或 `ANTHROPIC_API_KEY` / `HTTPS_PROXY`，`extra_env` 最后覆盖。配置里的 `tool` 字段不再影响启动结果。
