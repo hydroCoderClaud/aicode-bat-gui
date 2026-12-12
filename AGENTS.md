@@ -81,7 +81,7 @@ Structure:
 ### Key Design Decisions
 
 - **Single instance**: 使用 Win32 命名 Mutex (`Global\zysAITools-single-instance`) 确保只运行一个实例，重复启动时激活已有窗口。
-- **System tray**: 关闭按钮隐藏窗口到托盘（`ShowWindow(SW_HIDE)`），而非退出程序。使用 `tray_icon::set_event_handler` 回调处理托盘事件（双击恢复、右键菜单退出），因为窗口隐藏后 egui 的 `update()` 不再被调用，轮询模式无法工作。
+- **System tray**: 关闭按钮隐藏窗口到托盘（`ShowWindow(SW_HIDE)`），而非退出程序。托盘左键单击或右键菜单中的“显示界面”可恢复窗口，右键菜单也提供功能页快捷入口和退出；使用 `tray_icon::set_event_handler` 回调，因为窗口隐藏后 egui 的 `update()` 不再被调用，轮询模式无法工作。
 - **Launch mechanism**: Windows 写 `.ps1`（`$env:` 赋值 + 命令）到 `%TEMP%`，用 `wt -d <dir> powershell -NoExit -File` 在新终端执行；macOS 写 `.command`（`export` + `exec zsh -i`）并 `open -a Terminal`。
 - **AICLI 只服务 Claude Code**: 启动命令固定为 `claude`，环境变量固定为 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` 或 `ANTHROPIC_API_KEY` / `HTTPS_PROXY`，`extra_env` 最后覆盖。配置里的 `tool` 字段不再影响启动结果。
 - **Window icon**: 窗口/任务栏用多尺寸 `assets/app.ico`（16–256，`image` 解码取最大的 256）；Windows 托盘用 `assets/app-tray.ico`（16–32），避免把 256 缩到 16px 发虚。两者均由 `python3 tools/gen_icon.py <ico> [tray]` 生成。

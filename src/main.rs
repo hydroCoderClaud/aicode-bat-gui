@@ -2838,10 +2838,13 @@ impl eframe::App for LauncherApp {
                         use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
 
                         let menu = Menu::new();
+                        let item_show = MenuItem::new("显示界面", true, None);
                         let item_keychain = MenuItem::new("密码助手", true, None);
                         let item_codex = MenuItem::new("Codex 换 Key", true, None);
                         let item_codex_model = MenuItem::new("Codex 换模型", true, None);
                         let item_quit = MenuItem::new("退出", true, None);
+                        let _ = menu.append(&item_show);
+                        let _ = menu.append(&PredefinedMenuItem::separator());
                         let _ = menu.append(&item_keychain);
                         let _ = menu.append(&item_codex);
                         if ENABLE_CODEX_MODEL {
@@ -2850,6 +2853,7 @@ impl eframe::App for LauncherApp {
                         let _ = menu.append(&PredefinedMenuItem::separator());
                         let _ = menu.append(&item_quit);
 
+                        let show_id = item_show.id().clone();
                         let keychain_id = item_keychain.id().clone();
                         let codex_id = item_codex.id().clone();
                         let codex_model_id = item_codex_model.id().clone();
@@ -2859,7 +2863,18 @@ impl eframe::App for LauncherApp {
                         // 但 Windows 消息分发仍会触发这些回调，因此可直接调用 Win32 API。
                         let hwnd_val = h;
                         tray_icon::TrayIconEvent::set_event_handler(Some(move |event: tray_icon::TrayIconEvent| {
-                            if let tray_icon::TrayIconEvent::DoubleClick { .. } = event {
+                            let should_show = matches!(
+                                event,
+                                tray_icon::TrayIconEvent::Click {
+                                    button: tray_icon::MouseButton::Left,
+                                    button_state: tray_icon::MouseButtonState::Up,
+                                    ..
+                                } | tray_icon::TrayIconEvent::DoubleClick {
+                                    button: tray_icon::MouseButton::Left,
+                                    ..
+                                }
+                            );
+                            if should_show {
                                 unsafe {
                                     ShowWindow(hwnd_val, SW_SHOW);
                                     SetForegroundWindow(hwnd_val);
@@ -2871,7 +2886,12 @@ impl eframe::App for LauncherApp {
                         let quit_flag = self.tray_quit.clone();
                         let tab_flag = self.tray_switch_tab.clone();
                         tray_icon::menu::MenuEvent::set_event_handler(Some(move |event: tray_icon::menu::MenuEvent| {
-                            if event.id == keychain_id {
+                            if event.id == show_id {
+                                unsafe {
+                                    ShowWindow(hwnd_val2, SW_SHOW);
+                                    SetForegroundWindow(hwnd_val2);
+                                }
+                            } else if event.id == keychain_id {
                                 tab_flag.store(1, Ordering::Relaxed);
                                 unsafe {
                                     ShowWindow(hwnd_val2, SW_SHOW);
