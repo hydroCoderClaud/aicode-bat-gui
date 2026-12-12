@@ -26,6 +26,9 @@ cargo build
 # Build release (must copy to exe/ afterwards)
 cargo build --release
 cp target/release/aicode-bat-gui.exe exe/aicode-bat-gui.exe
+
+# macOS: 构建 release → 打包 .app → 安装到 /Applications
+./tools/package_macos.sh
 ```
 
 **重要**: `cargo build --release` 后必须复制到 `exe/` 目录。
