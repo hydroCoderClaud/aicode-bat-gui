@@ -6,7 +6,6 @@ Windows 桌面 GUI 应用，用于管理和启动 Claude Code，并保存常用�
 
 - **多配置管理**：为 Claude Code 配置多个 profile，支持不同的 API 端点、密钥和代理设置
 - **一键启动**：在新终端窗口中启动 Claude Code，自动注入 `ANTHROPIC_*` 环境变量
-- **API 连接测试**：支持 Anthropic、OpenAI 兼容、Gemini 等多种 API 的连接测试
 - **系统托盘**：最小化到托盘，支持快速恢复
 - **右键菜单**：在 Windows 文件浏览器中右键快速启动
 - **数据备份**：一键备份配置和密码数据，支持打开备份目录
@@ -23,11 +22,10 @@ Windows 桌面 GUI 应用，用于管理和启动 Claude Code，并保存常用�
 ## 技术栈
 
 - **语言**：Pure Rust
-- **GUI**：eframe / egui 0.29
-- **HTTP**：reqwest（异步，支持 SOCKS 代理）
-- **异步运行时**：tokio
-- **系统托盘**：tray-icon 0.19
-- **Windows 集成**：Win32 FFI
+- **GUI**：eframe / egui 0.29（glow 后端）
+- **配置与存储**：serde / `serde_json` / `toml_edit`；`rusqlite`（读写 Codex 的 `state_5.sqlite`）
+- **系统托盘**：tray-icon 0.19（仅 Windows 接入）
+- **Windows 集成**：Win32 FFI（`FindWindowW` / `ShellExecuteW` / 进程快照）、`winreg`
 
 ## 开发
 
@@ -60,12 +58,13 @@ open "dist/AICode BAT GUI.app"
 | 文件 | 职责 |
 |------|------|
 | `src/main.rs` | 入口、Win32 FFI、单实例检测、系统托盘、egui UI |
+| `src/ui_theme.rs` | 设计令牌（字号/间距/颜色）与全局样式、通用组件 |
 | `src/config.rs` | 配置数据结构和 CRUD 操作 |
-| `src/launcher.rs` | Windows 启动机制 |
-| `src/api_test.rs` | 异步 HTTP 连接测试 |
+| `src/launcher.rs` | 启动机制（Windows `wt`/PowerShell、macOS `.command` + Terminal） |
 | `src/keychain.rs` | 密码存储管理 |
 | `src/codex.rs` | Codex 换 Key：关闭/拉起 ChatGPT、读写 `~/.codex/auth.json` |
 | `src/codex_model.rs` | Codex 换模型：合并写入 `~/.codex/config.toml`、备份/回滚/还原、同步桌面版模型选择 |
+| `src/codex_threads.rs` | 旧会话迁移：读写 `~/.codex/state_5.sqlite` 的 `threads` 表 |
 
 ### 配置文件
 
@@ -73,6 +72,8 @@ open "dist/AICode BAT GUI.app"
 
 ## 平台支持
 
-- **Windows**：完全支持，包含右键菜单注册、托盘隐藏与恢复、Codex 换 Key
-- **macOS**：可运行的兼容版本，支持配置管理、密码助手、在 `Terminal.app` 中启动 CLI，以及通过应用内按钮安装 Finder 右键 Quick Action
+- **Windows**：完全支持，包含右键菜单注册、托盘隐藏与恢复、Codex 换 Key / 换模型
+- **macOS**：可编译、可运行的兼容版本，支持配置管理、密码助手、在 `Terminal.app` 中启动 CLI。
+  **没有系统托盘**（关窗即退出），也**没有 Finder 右键**；Codex 换 Key / 换模型 / 还原会提示
+  「仅支持 Windows」。详见 [docs/macos-compat.md](docs/macos-compat.md)
 - **Linux**：基础兼容，非主要支持平台

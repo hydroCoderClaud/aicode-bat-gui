@@ -3001,23 +3001,6 @@ impl eframe::App for LauncherApp {
                                     ui.close_menu();
                                 }
                             }
-                            #[cfg(target_os = "macos")]
-                            {
-                                if ui.button("安装 Finder 右键").clicked() {
-                                    match register_context_menu() {
-                                        Ok(_) => self.status = "✅ Finder 右键安装成功".into(),
-                                        Err(e) => self.status = format!("❌ 安装失败：{}", e),
-                                    }
-                                    ui.close_menu();
-                                }
-                                if ui.button("卸载 Finder 右键").clicked() {
-                                    match unregister_context_menu() {
-                                        Ok(_) => self.status = "✅ Finder 右键已卸载".into(),
-                                        Err(e) => self.status = format!("❌ 卸载失败：{}", e),
-                                    }
-                                    ui.close_menu();
-                                }
-                            }
                             ui.separator();
                             if ui
                                 .button("备份数据")
@@ -3622,22 +3605,41 @@ fn looks_like_url(value: &str) -> bool {
     (2..=24).contains(&tld.len()) && tld.chars().all(|c| c.is_ascii_alphabetic())
 }
 
-/// 用系统默认浏览器打开网址；无协议时按 https 补全
-#[cfg(windows)]
-fn open_url_in_browser(url: &str) {
+/// 无协议时按 https 补全，Open 命令都吃补全后的绝对 URL
+fn normalized_url(url: &str) -> String {
     let t = url.trim();
-    let target = if t.to_ascii_lowercase().starts_with("http://")
+    if t.to_ascii_lowercase().starts_with("http://")
         || t.to_ascii_lowercase().starts_with("https://")
     {
         t.to_string()
     } else {
         format!("https://{t}")
-    };
+    }
+}
+
+/// 用系统默认浏览器打开网址（Windows：ShellExecuteW）
+#[cfg(windows)]
+fn open_url_in_browser(url: &str) {
+    let target = normalized_url(url);
     let op: Vec<u16> = "open\0".encode_utf16().collect();
     let file: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         ShellExecuteW(0, op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
     }
+}
+
+/// 用系统默认浏览器打开网址（macOS：open）
+#[cfg(target_os = "macos")]
+fn open_url_in_browser(url: &str) {
+    let _ = std::process::Command::new("open").arg(normalized_url(url)).spawn();
+}
+
+/// 用系统默认浏览器打开网址（其它类 Unix：xdg-open）
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn open_url_in_browser(url: &str) {
+    let _ = std::process::Command::new("xdg-open")
+        .arg(normalized_url(url))
+        .spawn();
 }
 
 fn is_secret_field(key: &str) -> bool {
@@ -3739,233 +3741,6 @@ fn unregister_context_menu() -> Result<(), String> {
         r"Software\Classes\CLSID\{A5C7B3F1-2E4D-4A8B-9C1F-3D7E6F8A9B2C}",
     );
     Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn register_context_menu() -> Result<(), String> {
-    let services_dir = dirs::home_dir()
-        .ok_or("无法获取用户目录")?
-        .join("Library/Services");
-    std::fs::create_dir_all(&services_dir)
-        .map_err(|e| format!("创建 Services 目录失败：{}", e))?;
-
-    let workflow_dir = services_dir.join("Open in AICode BAT GUI.workflow");
-    let contents_dir = workflow_dir.join("Contents");
-    let resources_dir = contents_dir.join("Resources");
-
-    if workflow_dir.exists() {
-        std::fs::remove_dir_all(&workflow_dir)
-            .map_err(|e| format!("覆盖旧的 Finder 右键失败：{}", e))?;
-    }
-    std::fs::create_dir_all(&resources_dir)
-        .map_err(|e| format!("创建 workflow 目录失败：{}", e))?;
-
-    let launch_command = macos_quick_action_command()?;
-    let command = format!(
-        "selected_path=\"$1\"\nif [ -z \"$selected_path\" ] || [ ! -d \"$selected_path\" ]; then\n  exit 0\nfi\nnohup {} \"$selected_path\" >/tmp/aicode-bat-gui-quick-action.log 2>&1 &\n",
-        launch_command,
-    );
-
-    let info_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>CFBundleDevelopmentRegion</key>
-	<string>en_US</string>
-	<key>CFBundleIdentifier</key>
-	<string>com.hydrocoderclaud.aicode-bat-gui.service</string>
-	<key>CFBundleName</key>
-	<string>AICode BAT GUI</string>
-	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
-	<key>NSServices</key>
-	<array>
-		<dict>
-			<key>NSMenuItem</key>
-			<dict>
-				<key>default</key>
-				<string>Open in AICode BAT GUI</string>
-			</dict>
-			<key>NSMessage</key>
-			<string>runWorkflowAsService</string>
-			<key>NSSendFileTypes</key>
-			<array>
-				<string>public.folder</string>
-			</array>
-		</dict>
-	</array>
-</dict>
-</plist>
-"#;
-
-    let document_wflow = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>AMApplicationBuild</key>
-	<string>554</string>
-	<key>AMApplicationVersion</key>
-	<string>2.10</string>
-	<key>AMDocumentVersion</key>
-	<string>2</string>
-	<key>actions</key>
-	<array>
-		<dict>
-			<key>action</key>
-			<dict>
-				<key>AMAccepts</key>
-				<dict>
-					<key>Container</key>
-					<string>List</string>
-					<key>Optional</key>
-					<true/>
-					<key>Types</key>
-					<array>
-						<string>com.apple.cocoa.path</string>
-					</array>
-				</dict>
-				<key>AMActionVersion</key>
-				<string>2.0.3</string>
-				<key>AMParameterProperties</key>
-				<dict/>
-				<key>AMProvides</key>
-				<dict>
-					<key>Container</key>
-					<string>List</string>
-					<key>Types</key>
-					<array>
-						<string>com.apple.cocoa.string</string>
-					</array>
-				</dict>
-				<key>ActionBundlePath</key>
-				<string>/System/Library/Automator/Run Shell Script.action</string>
-				<key>ActionName</key>
-				<string>Run Shell Script</string>
-				<key>ActionParameters</key>
-				<dict>
-					<key>CheckedForUserDefaultShell</key>
-					<false/>
-					<key>COMMAND_STRING</key>
-					<string>{}</string>
-					<key>inputMethod</key>
-					<integer>1</integer>
-					<key>shell</key>
-					<string>/bin/zsh</string>
-					<key>source</key>
-					<string></string>
-				</dict>
-				<key>Application</key>
-				<array>
-					<string>Automator</string>
-				</array>
-				<key>BundleIdentifier</key>
-				<string>com.apple.RunShellScript</string>
-				<key>CFBundleVersion</key>
-				<string>2.0.3</string>
-				<key>CanShowWhenRun</key>
-				<true/>
-				<key>Category</key>
-				<array>
-					<string>AMCategoryUtilities</string>
-				</array>
-				<key>Class Name</key>
-				<string>RunShellScriptAction</string>
-				<key>UUID</key>
-				<string>11111111-1111-1111-1111-111111111111</string>
-				<key>arguments</key>
-				<dict/>
-			</dict>
-		</dict>
-	</array>
-	<key>connectors</key>
-	<dict/>
-	<key>workflowMetaData</key>
-	<dict>
-            <key>serviceApplicationBundleID</key>
-            <string>com.apple.finder</string>
-            <key>serviceApplicationPath</key>
-            <string>/System/Library/CoreServices/Finder.app</string>
-            <key>serviceInputTypeIdentifier</key>
-            <string>com.apple.Automator.fileSystemObject</string>
-            <key>serviceOutputTypeIdentifier</key>
-            <string>com.apple.Automator.nothing</string>
-            <key>serviceProcessesInput</key>
-            <integer>0</integer>
-            <key>workflowTypeIdentifier</key>
-		<string>com.apple.Automator.servicesMenu</string>
-	</dict>
-</dict>
-</plist>
-"#,
-        xml_escape(&command),
-    );
-
-    std::fs::write(contents_dir.join("Info.plist"), info_plist)
-        .map_err(|e| format!("写 Info.plist 失败：{}", e))?;
-    std::fs::write(resources_dir.join("document.wflow"), document_wflow)
-        .map_err(|e| format!("写 document.wflow 失败：{}", e))?;
-
-    refresh_macos_services()?;
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn unregister_context_menu() -> Result<(), String> {
-    let workflow_dir = dirs::home_dir()
-        .ok_or("无法获取用户目录")?
-        .join("Library/Services/Open in AICode BAT GUI.workflow");
-    if workflow_dir.exists() {
-        std::fs::remove_dir_all(&workflow_dir)
-            .map_err(|e| format!("删除 Finder 右键失败：{}", e))?;
-    }
-    refresh_macos_services()?;
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn refresh_macos_services() -> Result<(), String> {
-    for args in [vec!["-flush"], vec!["-update"]] {
-        let status = std::process::Command::new("/System/Library/CoreServices/pbs")
-            .args(&args)
-            .status()
-            .map_err(|e| format!("刷新 Services 缓存失败：{}", e))?;
-        if !status.success() {
-            return Err(format!("刷新 Services 缓存失败：退出码 {:?}", status.code()));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn shell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-#[cfg(target_os = "macos")]
-fn macos_quick_action_command() -> Result<String, String> {
-    let executable = std::env::current_exe()
-        .map_err(|e| format!("无法获取当前程序路径：{}", e))?;
-
-    if let Some(app_bundle) = executable
-        .ancestors()
-        .find(|path| path.extension().is_some_and(|ext| ext == "app"))
-    {
-        return Ok(format!(
-            "open {} --args",
-            shell_single_quote(&app_bundle.to_string_lossy()),
-        ));
-    }
-
-    Ok(shell_single_quote(&executable.to_string_lossy()))
-}
-
-#[cfg(target_os = "macos")]
-fn xml_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 // ── 数据备份 ────────────────────────────────────────────────────────────────

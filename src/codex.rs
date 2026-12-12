@@ -791,6 +791,19 @@ pub(crate) fn start_app(_app: &str, _image: &str, _logger: &mut Logger) -> Resul
     Err("进程控制目前仅支持 Windows".to_string())
 }
 
+// 非 Windows 没有进程快照能力。换 Key / 换模型的主流程会在「仅支持 Windows」处提前
+// 返回，这里只提供同签名的空实现，保证 macOS/Linux 能编译通过。
+
+#[cfg(not(windows))]
+pub(crate) fn process_running(_image: &str) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub(crate) fn latest_process_start(_image: &str) -> Option<std::time::SystemTime> {
+    None
+}
+
 // ── 主流程 ──────────────────────────────────────────────────────────────────
 
 pub fn run_switch(req: &Request, progress: &mut dyn FnMut(String)) -> Outcome {
