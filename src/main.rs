@@ -2826,8 +2826,8 @@ impl eframe::App for LauncherApp {
             if h != 0 {
                 self.hwnd = h;
 
-                // 解码 ico → RGBA
-                if let Ok(img) = image::load_from_memory(include_bytes!("../assets/app.ico")) {
+                // 解码 ico → RGBA（托盘用 16–32px 的小图标，避免把 256px 缩到 16px 变糊）
+                if let Ok(img) = image::load_from_memory(include_bytes!("../assets/app-tray.ico")) {
                     let rgba = img.to_rgba8();
                     let (w, h_img) = (rgba.width(), rgba.height());
                     if let Ok(icon) = tray_icon::Icon::from_rgba(rgba.into_raw(), w, h_img) {
