@@ -728,11 +728,13 @@ impl LauncherApp {
                                 }
                                 if secret && !visible {
                                     ui.add(egui::TextEdit::singleline(&mut form.fields[i].1)
+                                        .id_source(("kc_field_value", form.id.as_str(), i))
                                         .hint_text("值")
                                         .password(true)
                                         .desired_width(ui.available_width()));
                                 } else {
                                     ui.add(egui::TextEdit::multiline(&mut form.fields[i].1)
+                                        .id_source(("kc_field_value", form.id.as_str(), i))
                                         .hint_text("值")
                                         .desired_rows(1)
                                         .desired_width(ui.available_width()));
