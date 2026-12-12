@@ -121,6 +121,25 @@
 - 查找顺序：**程序所在目录** → `~/.codex/`
 - 模板提供 `[model_providers.deepseek]` 段与允许池；`model_catalog_json` 的 `~` 会被换成绝对路径
 - 允许池缺少 `none` 时自动补在数组开头（否则「关闭思考」会被过滤掉）
+- 模板**不在仓库里**（含 key，`/exe/` 整目录被 gitignore），首次使用需自备；最小可用示例：
+
+```toml
+model = "deepseek-flash"
+
+[model_providers.deepseek]
+name = "DeepSeek"
+base_url = "https://api.deepseek.com"
+wire_api = "responses"          # 非 responses 会被校验拒绝
+requires_openai_auth = false
+experimental_bearer_token = ""  # 页内「💾 保存 Key」就是改写这一行
+
+[desktop]
+enabled-reasoning-efforts = ["none", "low", "high"]
+```
+
+- 切 DeepSeek 还要求 `config.toml` 同目录有 `models.json`（模型目录，启动器只读），
+  缺它会在读取阶段中止；格式可用 `codex debug models -c model_catalog_json=<路径>` 验证。
+  目录里每个模型的 `supported_reasoning_levels` 决定可选档位，与允许池求交集。
 
 ### 3.4 执行步骤
 
