@@ -46,6 +46,12 @@ const SW_SHOW: i32 = 5;
 #[cfg(windows)]
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
+/// 应用对外显示名称：窗口标题、任务栏、托盘提示、顶栏品牌。
+///
+/// 单实例唤醒靠 `FindWindowW(null, 标题)` 找本进程窗口，所以窗口标题与这里
+/// 必须保持一致 —— 全部引用这一个常量，避免改名时漏改导致重复启动无法唤醒。
+const APP_NAME: &str = "Codex 启动管理器";
+
 // ── 入口 ─────────────────────────────────────────────────────────────────────
 
 fn main() -> eframe::Result {
@@ -68,7 +74,7 @@ fn main() -> eframe::Result {
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 // 已有实例运行：将右键目录写入临时文件，激活窗口后退出
                 signal_existing_instance();
-                let title: Vec<u16> = "CLI 启动管理器\0".encode_utf16().collect();
+                let title: Vec<u16> = format!("{}\0", APP_NAME).encode_utf16().collect();
                 let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
                 if hwnd != 0 {
                     ShowWindow(hwnd, SW_SHOW);
@@ -90,7 +96,7 @@ fn main() -> eframe::Result {
         .ok();
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("CLI 启动管理器")
+        .with_title(APP_NAME)
         .with_inner_size([1180.0, 820.0])
         .with_min_inner_size([960.0, 600.0]);
     if let Some(icon) = icon_data {
@@ -102,7 +108,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "CLI 启动管理器",
+        APP_NAME,
         options,
         Box::new(|cc| {
             ui_theme::install_fonts(&cc.egui_ctx);
@@ -2815,7 +2821,7 @@ impl eframe::App for LauncherApp {
         #[cfg(windows)]
         if self.hwnd == 0 {
             // 获取窗口句柄
-            let title: Vec<u16> = "CLI 启动管理器\0".encode_utf16().collect();
+            let title: Vec<u16> = format!("{}\0", APP_NAME).encode_utf16().collect();
             let h = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
             if h != 0 {
                 self.hwnd = h;
@@ -2887,7 +2893,7 @@ impl eframe::App for LauncherApp {
                         }));
 
                         if let Ok(tray) = tray_icon::TrayIconBuilder::new()
-                            .with_tooltip("CLI 启动管理器")
+                            .with_tooltip(APP_NAME)
                             .with_icon(icon)
                             .with_menu(Box::new(menu))
                             .build()
@@ -2932,7 +2938,7 @@ impl eframe::App for LauncherApp {
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     ui.label(
-                        egui::RichText::new("CLI 启动管理器")
+                        egui::RichText::new(APP_NAME)
                             .text_style(egui::TextStyle::Heading)
                             .strong(),
                     );
@@ -2959,7 +2965,7 @@ impl eframe::App for LauncherApp {
                         ui.selectable_value(
                             &mut self.active_tab,
                             AppTab::ConfigManager,
-                            egui::RichText::new("AICLI 启动").text_style(egui::TextStyle::Body),
+                            egui::RichText::new("Claude Code 启动").text_style(egui::TextStyle::Body),
                         );
                     });
 
