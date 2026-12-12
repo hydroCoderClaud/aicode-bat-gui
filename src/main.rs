@@ -246,6 +246,8 @@ struct KcEditForm {
     fields:    Vec<(String, String)>,   // 有序键值对
 }
 
+const KEYCHAIN_SEPARATOR_MARKER: &str = "\u{0}keychain_separator";
+
 /// Key 记录列表的「来源/备注」行内编辑状态
 #[derive(Clone, Default)]
 struct CodexHistoryEdit {
@@ -521,9 +523,9 @@ impl LauncherApp {
         let mut do_delete_cancel = false;
         let mut select_id: Option<String> = None;
         let mut do_add_field = false;
+        let mut do_add_separator = false;
         let mut do_remove_field: Option<usize> = None;
-        let mut do_move_field_up: Option<usize> = None;
-        let mut do_move_field_down: Option<usize> = None;
+        let mut do_reorder_field: Option<(usize, usize)> = None;
 
         // ── 左侧搜索 + 列表 ─────────────────────────────────────────────
         // 先算好过滤结果：列表、计数和回车选中都在同一帧内使用
@@ -661,7 +663,31 @@ impl LauncherApp {
                     // 字段：key 和 value 均为可编辑输入框
                     let field_count = form.fields.len();
                     for i in 0..field_count {
-                        ui.horizontal(|ui| {
+                        let normal_opacity = ui.painter().opacity();
+                        let is_dragged_row = egui::DragAndDrop::payload::<usize>(ui.ctx())
+                            .is_some_and(|dragged_index| *dragged_index == i);
+                        if is_dragged_row {
+                            ui.multiply_opacity(0.35);
+                        }
+                        let row_top = ui.cursor().min.y;
+                        if form.fields[i].0 == KEYCHAIN_SEPARATOR_MARKER {
+                            ui.horizontal(|ui| {
+                                let handle = drag_handle(ui);
+                                handle.dnd_set_drag_payload(i);
+                                        let line_width = (ui.available_width() - 120.0).max(24.0);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(line_width, 20.0),
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| ui.separator(),
+                                        );
+                                        if ui.small_button("删除").clicked() {
+                                            do_remove_field = Some(i);
+                                        }
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                            let handle = drag_handle(ui);
+                            handle.dnd_set_drag_payload(i);
                             // 字段名（固定宽度）
                             ui.add(egui::TextEdit::singleline(&mut form.fields[i].0)
                                 .hint_text("字段名")
@@ -674,20 +700,6 @@ impl LauncherApp {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button("删除").clicked() {
                                     do_remove_field = Some(i);
-                                }
-                                if i + 1 < field_count {
-                                    if ui.small_button("▼").clicked() {
-                                        do_move_field_down = Some(i);
-                                    }
-                                } else {
-                                    ui.add_enabled(false, egui::Button::new("▼").small());
-                                }
-                                if i > 0 {
-                                    if ui.small_button("▲").clicked() {
-                                        do_move_field_up = Some(i);
-                                    }
-                                } else {
-                                    ui.add_enabled(false, egui::Button::new("▲").small());
                                 }
                                 if ui.small_button("复制").clicked() {
                                     ui.output_mut(|o| o.copied_text = form.fields[i].1.clone());
@@ -727,12 +739,56 @@ impl LauncherApp {
                                 }
                             });
                         });
+                        }
+                        let row_rect = egui::Rect::from_min_max(
+                            egui::pos2(ui.min_rect().left(), row_top),
+                            egui::pos2(ui.min_rect().right(), ui.cursor().min.y),
+                        );
+                        let row_response = ui.interact(
+                            row_rect,
+                            ui.id().with(("kc_field_drop", i)),
+                            egui::Sense::hover(),
+                        );
+                        let dropped = row_response.dnd_release_payload::<usize>();
+                        let hovering = if dropped.is_none() {
+                            row_response.dnd_hover_payload::<usize>()
+                        } else {
+                            None
+                        };
+                        if let Some(from) = dropped.or(hovering) {
+                            let pointer_y = ui.ctx().pointer_interact_pos()
+                                .map(|position| position.y)
+                                .unwrap_or(row_rect.center().y);
+                            let moving_down = *from < i;
+                            let crossed_target_midpoint = if moving_down {
+                                pointer_y > row_rect.center().y
+                            } else {
+                                pointer_y < row_rect.center().y
+                            };
+                            if *from != i && crossed_target_midpoint {
+                                let to = if moving_down { i + 1 } else { i };
+                                do_reorder_field = Some((*from, to));
+                            }
+                        }
+                        ui.set_opacity(normal_opacity);
+                    }
+
+                    let primary_button_down = ui.ctx().input(|input| {
+                        input.pointer.button_down(egui::PointerButton::Primary)
+                    });
+                    if !primary_button_down {
+                        egui::DragAndDrop::clear_payload(ui.ctx());
                     }
 
                     ui.add_space(4.0);
-                    if ui.button("➕ 新增字段").clicked() {
-                        do_add_field = true;
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("➕ 新增字段").clicked() {
+                            do_add_field = true;
+                        }
+                        if ui.button("━ 添加横线").on_hover_text("在字段之间添加分隔线").clicked() {
+                            do_add_separator = true;
+                        }
+                    });
 
                     ui.add_space(8.0);
                     ui.separator();
@@ -795,6 +851,12 @@ impl LauncherApp {
             }
         }
 
+        if do_add_separator {
+            if let Some(form) = &mut self.kc_edit_form {
+                form.fields.push((KEYCHAIN_SEPARATOR_MARKER.into(), String::new()));
+            }
+        }
+
         if let Some(idx) = do_remove_field {
             if let Some(form) = &mut self.kc_edit_form {
                 if idx < form.fields.len() {
@@ -803,18 +865,16 @@ impl LauncherApp {
             }
         }
 
-        if let Some(idx) = do_move_field_up {
+        if let Some((from, to)) = do_reorder_field {
             if let Some(form) = &mut self.kc_edit_form {
-                if idx > 0 && idx < form.fields.len() {
-                    form.fields.swap(idx, idx - 1);
-                }
-            }
-        }
-
-        if let Some(idx) = do_move_field_down {
-            if let Some(form) = &mut self.kc_edit_form {
-                if idx + 1 < form.fields.len() {
-                    form.fields.swap(idx, idx + 1);
+                if from < form.fields.len() && to <= form.fields.len() {
+                    let field = form.fields.remove(from);
+                    let target = if from < to { to - 1 } else { to };
+                    let target = target.min(form.fields.len());
+                    form.fields.insert(target, field);
+                    if egui::DragAndDrop::has_payload_of_type::<usize>(ctx) {
+                        egui::DragAndDrop::set_payload(ctx, target);
+                    }
                 }
             }
         }
@@ -835,7 +895,7 @@ impl LauncherApp {
                         name: form.name.trim().to_string(),
                         tags,
                         fields: form.fields.into_iter()
-                            .filter(|(k, _)| !k.trim().is_empty())
+                            .filter(|(k, _)| k == KEYCHAIN_SEPARATOR_MARKER || !k.trim().is_empty())
                             .collect(),
                     };
                     let name = entry.name.clone();
@@ -3714,6 +3774,34 @@ fn is_secret_field(key: &str) -> bool {
     let k = key.to_lowercase();
     k.contains("密码") || k.contains("password") || k.contains("secret")
         || k.contains("token") || k.contains("key")
+}
+
+fn drag_handle(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(18.0, 20.0), egui::Sense::drag());
+    let palette = ui_theme::palette(ui.visuals().dark_mode);
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, ui_theme::RADIUS_CONTROL, palette.surface_hover);
+    }
+
+    let color = if response.hovered() {
+        palette.accent.gamma_multiply(0.85)
+    } else {
+        palette.text_tertiary.gamma_multiply(0.7)
+    };
+    let center = rect.center();
+    for x in [-3.0, 3.0] {
+        for y in [-4.5, 0.0, 4.5] {
+            ui.painter().circle_filled(
+                egui::pos2(center.x + x, center.y + y),
+                1.25,
+                color,
+            );
+        }
+    }
+
+    response.on_hover_cursor(egui::CursorIcon::Grab)
 }
 
 /// 密码助手左侧列表的一行：整行可点、选中整行高亮、标签作为悬停提示。
