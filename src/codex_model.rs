@@ -13,8 +13,10 @@
 // 找不到时回退到 %USERPROFILE%\.codex\ 下的同名文件：
 //   config.deepseek.toml —— [model_providers.deepseek] 片段 + model = deepseek-flash
 use crate::codex::{self, Logger};
+use crate::secure_store::{self, VaultKey};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ModelKind {
@@ -167,6 +169,10 @@ fn exe_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+pub fn app_template_path(kind: ModelKind) -> PathBuf {
+    exe_dir().join(kind.template_file())
+}
+
 /// 模板查找顺序：程序目录 → 用户目录\.codex\
 pub fn template_candidates(kind: ModelKind) -> Vec<PathBuf> {
     let name = kind.template_file();
@@ -220,6 +226,7 @@ pub fn parse_token(text: &str) -> Option<String> {
 }
 
 /// 替换模板文本里的 token 行，保留其余内容与缩进；找不到该行返回 None
+#[cfg(test)]
 pub fn replace_token(text: &str, token: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len() + token.len());
     let mut replaced = false;
@@ -240,33 +247,33 @@ pub fn replace_token(text: &str, token: &str) -> Option<String> {
     }
 }
 
-/// 读取模板中的 DeepSeek key
-pub fn read_template_token(kind: ModelKind) -> Result<String, String> {
-    let path = resolve_template(kind)?;
+/// Remove the legacy plaintext token after it has been migrated into the encrypted app data.
+pub fn remove_template_token(kind: ModelKind) -> Result<Option<PathBuf>, String> {
+    let path = app_template_path(kind);
+    if !path.is_file() {
+        return Ok(None);
+    }
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
-    parse_token(&text).ok_or_else(|| format!("{} 中没有 {TOKEN_KEY}", path.display()))
-}
-
-/// 写入模板中的 DeepSeek key（先备份为 .toml.bak，再原子替换）
-pub fn write_template_token(kind: ModelKind, token: &str) -> Result<PathBuf, String> {
-    let token = token.trim();
-    if token.is_empty() {
-        return Err("key 不能为空".to_string());
+    let mut removed = false;
+    let updated = text
+        .lines()
+        .filter(|line| {
+            if is_token_line(line) {
+                removed = true;
+                false
+            } else {
+                true
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if removed {
+        secure_store::write_atomic(&path, updated.as_bytes())?;
+        Ok(Some(path))
+    } else {
+        Ok(None)
     }
-    if token.contains('"') || token.chars().any(|c| c.is_control()) {
-        return Err("key 不能包含引号或控制字符".to_string());
-    }
-    let path = resolve_template(kind)?;
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
-    let updated = replace_token(&text, token)
-        .ok_or_else(|| format!("{} 中没有 {TOKEN_KEY} 行", path.display()))?;
-    let _ = std::fs::copy(&path, path.with_extension("toml.bak"));
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, updated).map_err(|e| format!("写入 {} 失败：{e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("替换 {} 失败：{e}", path.display()))?;
-    Ok(path)
 }
 
 // ── 备份目录 ────────────────────────────────────────────────────────────────
@@ -369,10 +376,21 @@ fn read_meta(dir: &Path) -> Option<SnapshotMeta> {
 
 /// 切换前备份：config.toml、models.json、auth.json 全部复制一份。
 /// 只要有一个需要备份的文件复制失败就返回错误，调用方必须中止切换。
+#[cfg(test)]
 fn backup_before_switch(
     config_path: &Path,
     root: &Path,
     meta: &SnapshotMeta,
+    logger: &mut Logger,
+) -> Result<PathBuf, String> {
+    backup_before_switch_with_key(config_path, root, meta, None, logger)
+}
+
+fn backup_before_switch_with_key(
+    config_path: &Path,
+    root: &Path,
+    meta: &SnapshotMeta,
+    vault_key: Option<&VaultKey>,
     logger: &mut Logger,
 ) -> Result<PathBuf, String> {
     let dir = new_snapshot_dir(root)?;
@@ -395,16 +413,27 @@ fn backup_before_switch(
         }
         // 一次读入内存：既避免「读两次之间源文件被改写」的竞态（ChatGPT 运行中会重写
         // config.toml），也把 5 次全量读降为 2 次。
-        let bytes = std::fs::read(src)
-            .map_err(|e| format!("读取 {} 失败：{}（本次切换已中止）", src.display(), e))?;
+        let bytes = Zeroizing::new(
+            std::fs::read(src)
+                .map_err(|e| format!("读取 {} 失败：{}（本次切换已中止）", src.display(), e))?,
+        );
         let dest = dir.join(label);
-        std::fs::write(&dest, &bytes)
+        let stored = match vault_key {
+            Some(key) => key.encrypt(&bytes)
+                .map_err(|e| format!("加密备份 {} 失败：{}（本次切换已中止）", src.display(), e))?,
+            None => bytes.to_vec(),
+        };
+        secure_store::write_atomic(&dest, &stored)
             .map_err(|e| format!("备份 {} 失败：{}（本次切换已中止）", src.display(), e))?;
 
         // 复制后立即回读校验，避免拿到半个文件
         let copied = std::fs::read(&dest)
             .map_err(|e| format!("回读备份 {} 失败：{}", dest.display(), e))?;
-        if copied != bytes {
+        let verified = match vault_key {
+            Some(key) => key.decrypt(&copied)?,
+            None => Zeroizing::new(copied),
+        };
+        if verified != bytes {
             return Err(format!(
                 "备份 {} 后校验失败（内容不一致，本次切换已中止）",
                 src.display()
@@ -443,38 +472,37 @@ fn backup_before_switch(
 }
 
 /// 用备份里的 config.toml 覆盖目标文件：写入前先把当前文件另存，避免丢当前状态。
+#[cfg(test)]
 fn restore_from_snapshot(
     snapshot_dir: &Path,
     config_path: &Path,
     root: &Path,
     logger: &mut Logger,
 ) -> Result<(), String> {
-    let src = snapshot_dir.join("config.toml");
-    if !src.is_file() {
-        return Err(format!("备份 {} 里没有 config.toml", snapshot_dir.display()));
-    }
-    let bytes = std::fs::read(&src).map_err(|e| format!("读取备份失败：{}", e))?;
+    restore_from_snapshot_with_key(snapshot_dir, config_path, root, None, logger)
+}
 
-    // 有 sha256 就校验，没有则退回「能被 TOML 解析 + 有 model」
-    if let Ok(expected) = std::fs::read_to_string(snapshot_dir.join("config.toml.sha256")) {
-        if sha256_hex(&bytes) != expected.trim() {
-            return Err("备份文件的 sha256 与记录不一致，已中止（备份可能已损坏）".into());
-        }
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let doc = text
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| format!("备份里的 config.toml 无法解析：{}", e))?;
-    let model = doc.get("model").and_then(|v| v.as_str()).unwrap_or("");
-    if model.trim().is_empty() {
-        return Err("备份里的 config.toml 没有 model 字段，已中止".into());
-    }
+fn restore_from_snapshot_with_key(
+    snapshot_dir: &Path,
+    config_path: &Path,
+    root: &Path,
+    vault_key: Option<&VaultKey>,
+    logger: &mut Logger,
+) -> Result<(), String> {
+    let bytes = read_valid_snapshot_config(snapshot_dir, vault_key)?;
 
     if config_path.exists() {
         let dir = new_snapshot_dir(root)?;
-        let bytes = std::fs::read(config_path)
-            .map_err(|e| format!("还原前读取当前配置失败：{}", e))?;
-        std::fs::write(dir.join("config.toml"), &bytes)
+        let bytes = Zeroizing::new(
+            std::fs::read(config_path)
+                .map_err(|e| format!("还原前读取当前配置失败：{}", e))?,
+        );
+        let dest = dir.join("config.toml");
+        let saved = match vault_key {
+            Some(key) => key.encrypt(&bytes)?,
+            None => bytes.to_vec(),
+        };
+        secure_store::write_atomic(&dest, &saved)
             .map_err(|e| format!("还原前备份当前配置失败：{}", e))?;
 
         // 也写 meta.json：否则列表里只剩时间戳，看不出这是哪一版
@@ -509,11 +537,44 @@ fn restore_from_snapshot(
     write_config_atomic(config_path, &bytes)?;
 
     let after = std::fs::read(config_path).map_err(|e| format!("回读失败：{}", e))?;
-    if after != bytes {
+    if after.as_slice() != bytes.as_slice() {
         return Err("还原后回读校验失败：文件与备份不一致".into());
     }
     logger.step("✅ 已还原本地备份");
     Ok(())
+}
+
+fn read_valid_snapshot_config(
+    snapshot_dir: &Path,
+    vault_key: Option<&VaultKey>,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    #[derive(serde::Deserialize)]
+    struct SnapshotModel {
+        model: Option<String>,
+    }
+
+    let src = snapshot_dir.join("config.toml");
+    if !src.is_file() {
+        return Err(format!("备份 {} 里没有 config.toml", snapshot_dir.display()));
+    }
+    let stored = Zeroizing::new(std::fs::read(&src).map_err(|e| format!("读取备份失败：{}", e))?);
+    let bytes = match vault_key {
+        Some(key) if secure_store::is_encrypted(&stored) => key.decrypt(&stored)?,
+        _ => stored,
+    };
+    if let Ok(expected) = std::fs::read_to_string(snapshot_dir.join("config.toml.sha256")) {
+        if sha256_hex(&bytes) != expected.trim() {
+            return Err("备份文件的 sha256 与记录不一致，已中止（备份可能已损坏）".into());
+        }
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| format!("备份里的 config.toml 不是有效 UTF-8：{}", error))?;
+    let snapshot = toml_edit::de::from_str::<SnapshotModel>(text)
+        .map_err(|e| format!("备份里的 config.toml 无法解析：{}", e))?;
+    if snapshot.model.as_deref().unwrap_or("").trim().is_empty() {
+        return Err("备份里的 config.toml 没有 model 字段，已中止".into());
+    }
+    Ok(bytes)
 }
 
 /// 列出所有可用快照，新的在前
@@ -629,6 +690,16 @@ fn prune_snapshots(root: &Path, logger: &mut Logger) {
             Err(e) => logger.step(format!("清理旧备份 {} 失败：{}", stale.dir.display(), e)),
         }
     }
+}
+
+pub(crate) fn enforce_snapshot_retention(root: &Path) -> Vec<String> {
+    let mut sink = Vec::new();
+    let mut progress = |line| sink.push(line);
+    let mut logger = Logger::new(&mut progress);
+    prune_snapshots(root, &mut logger);
+    sink.into_iter()
+        .filter(|line| line.starts_with("清理旧备份") && line.contains("失败"))
+        .collect()
 }
 
 // ── 合并写入 ────────────────────────────────────────────────────────────────
@@ -773,6 +844,21 @@ fn apply_provider_section(
     let existed = mp.contains_key(PROVIDER_KEY);
     mp.insert(PROVIDER_KEY, provider_item);
     Ok(!existed)
+}
+
+fn inject_deepseek_token(template_text: &str, token: &str) -> Result<String, String> {
+    if token.trim().is_empty() {
+        return Err("加密配置中没有 DeepSeek Token".into());
+    }
+    let mut template = extract_provider_section(template_text)?;
+    let provider = template
+        .get_mut("model_providers")
+        .and_then(|providers| providers.as_table_mut())
+        .and_then(|providers| providers.get_mut(PROVIDER_KEY))
+        .and_then(|provider| provider.as_table_mut())
+        .ok_or_else(|| "DeepSeek 模板缺少 provider 配置表".to_string())?;
+    provider.insert(TOKEN_KEY, toml_edit::value(token));
+    Ok(template.to_string())
 }
 
 /// 纯合并：只改 model / model_provider / model_catalog_json / [model_providers.deepseek]，
@@ -1420,6 +1506,8 @@ fn relaunch(app: &str, image: &str, logger: &mut Logger) -> bool {
 pub fn run_switch(
     kind: ModelKind,
     config_path: &str,
+    deepseek_token: &str,
+    vault_key: &VaultKey,
     process_name: &str,
     app_id: &str,
     backup_dir: &Path,
@@ -1472,7 +1560,13 @@ pub fn run_switch(
                         done!(false, false, String::new(), None);
                     }
                     logger.step(format!("模板：{}", path.display()));
-                    Some(text)
+                    match inject_deepseek_token(&text, deepseek_token) {
+                        Ok(template) => Some(template),
+                        Err(error) => {
+                            logger.step(format!("❌ {}", error));
+                            done!(false, false, String::new(), None);
+                        }
+                    }
                 }
                 Err(e) => {
                     logger.step(format!("❌ 读取模板 {} 失败：{}", path.display(), e));
@@ -1623,7 +1717,13 @@ pub fn run_switch(
         files: Vec::new(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
     };
-    let snapshot = match backup_before_switch(&target, &root, &meta, &mut logger) {
+    let snapshot = match backup_before_switch_with_key(
+        &target,
+        &root,
+        &meta,
+        Some(vault_key),
+        &mut logger,
+    ) {
         Ok(dir) => dir,
         Err(e) => {
             logger.step(format!("❌ {}", e));
@@ -1649,13 +1749,34 @@ pub fn run_switch(
     // 放在「关闭之后、写配置之前」：此时数据库没有写入者，备份一致；
     // 迁移失败可以干净地中止（config 还没动）。
     if !migrate_ids.is_empty() {
-        let db_backup = snapshot.join("state_5.sqlite");
-        if let Err(e) = crate::codex_threads::backup_db(&target, &db_backup) {
+        let db_plaintext = std::env::temp_dir().join(format!(
+            "zysaitools-state-backup-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        if let Err(e) = crate::codex_threads::backup_db(&target, &db_plaintext) {
+            let _ = std::fs::remove_file(&db_plaintext);
             logger.step(format!("❌ 备份会话数据库失败：{e}"));
             logger.step("已中止：config 未改动，正在重新拉起 ChatGPT…");
             let launch_ok = relaunch(&app, &image, &mut logger);
             done!(false, launch_ok, merged.model, Some(snapshot));
         }
+        let db_bytes = match std::fs::read(&db_plaintext) {
+            Ok(bytes) => Zeroizing::new(bytes),
+            Err(error) => {
+                logger.step(format!("❌ 读取会话数据库备份失败：{error}"));
+                let _ = std::fs::remove_file(&db_plaintext);
+                let launch_ok = relaunch(&app, &image, &mut logger);
+                done!(false, launch_ok, merged.model, Some(snapshot));
+            }
+        };
+        let db_backup = snapshot.join("state_5.sqlite");
+        if let Err(error) = secure_store::write_encrypted(&db_backup, vault_key, &db_bytes) {
+            logger.step(format!("❌ 加密会话数据库备份失败：{error}"));
+            let _ = std::fs::remove_file(&db_plaintext);
+            let launch_ok = relaunch(&app, &image, &mut logger);
+            done!(false, launch_ok, merged.model, Some(snapshot));
+        }
+        let _ = std::fs::remove_file(&db_plaintext);
         logger.step(format!("已备份会话数据库 → {}", db_backup.display()));
         match crate::codex_threads::migrate(
             &target,
@@ -1858,6 +1979,7 @@ pub fn run_restore_snapshot(
     process_name: &str,
     app_id: &str,
     backup_dir: &Path,
+    vault_key: &VaultKey,
     progress: &mut dyn FnMut(String),
 ) -> Outcome {
     let mut logger = Logger::new(progress);
@@ -1903,6 +2025,11 @@ pub fn run_restore_snapshot(
         logger.step("❌ 备份里没有 config.toml");
         done!(false, false, String::new());
     }
+    if let Err(error) = read_valid_snapshot_config(snapshot, Some(vault_key)) {
+        logger.step(format!("❌ 备份校验失败：{error}"));
+        logger.step("已中止：ChatGPT 未关闭，config.toml 未改动");
+        done!(false, false, String::new());
+    }
 
     #[cfg(not(windows))]
     {
@@ -1916,7 +2043,13 @@ pub fn run_restore_snapshot(
     }
 
     let root = snapshot_root(backup_dir);
-    if let Err(e) = restore_from_snapshot(snapshot, &target, &root, &mut logger) {
+    if let Err(e) = restore_from_snapshot_with_key(
+        snapshot,
+        &target,
+        &root,
+        Some(vault_key),
+        &mut logger,
+    ) {
         logger.step(format!("❌ {}", e));
         let launch_ok = relaunch(&app, &image, &mut logger);
         done!(false, launch_ok, String::new());
@@ -2930,6 +3063,62 @@ base_url = "https://aicode.cat"
     }
 
     #[test]
+    fn model_snapshot_encrypts_sensitive_files_and_restores_them() {
+        let dir = temp_dir();
+        let config = dir.join("config.toml");
+        let backup_root = snapshot_root(&dir.join("backup"));
+        let models = dir.join("models.json");
+        let auth = dir.join("auth.json");
+        std::fs::write(&config, RICH_CONFIG).unwrap();
+        std::fs::write(&models, "{\"models\":[]}").unwrap();
+        std::fs::write(&auth, "{\"OPENAI_API_KEY\":\"sk-private\"}").unwrap();
+        let vault_key = VaultKey::create("a sufficiently long passphrase", &dir.join(".vault"))
+            .unwrap();
+        let meta = SnapshotMeta {
+            created: "test".into(),
+            from_model: String::new(),
+            from_provider: String::new(),
+            from_catalog: String::new(),
+            from_desktop_efforts: String::new(),
+            from_effort: String::new(),
+            to_effort: String::new(),
+            to_model: String::new(),
+            to_provider: String::new(),
+            files: Vec::new(),
+            app_version: env!("CARGO_PKG_VERSION").into(),
+        };
+        let mut sink = |_: String| {};
+        let mut logger = Logger::new(&mut sink);
+        let snapshot = backup_before_switch_with_key(
+            &config,
+            &backup_root,
+            &meta,
+            Some(&vault_key),
+            &mut logger,
+        )
+        .unwrap();
+        let encrypted_auth = std::fs::read(snapshot.join("auth.json")).unwrap();
+        assert!(secure_store::is_encrypted(&encrypted_auth));
+        assert!(!String::from_utf8_lossy(&encrypted_auth).contains("sk-private"));
+        assert_eq!(
+            vault_key.decrypt(&encrypted_auth).unwrap().as_slice(),
+            std::fs::read(&auth).unwrap().as_slice()
+        );
+
+        std::fs::write(&config, "model = \"changed\"\n").unwrap();
+        restore_from_snapshot_with_key(
+            &snapshot,
+            &config,
+            &backup_root,
+            Some(&vault_key),
+            &mut logger,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&config).unwrap(), RICH_CONFIG.as_bytes());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn prune_keeps_latest_snapshots() {
         let dir = temp_dir();
         let root = snapshot_root(&dir.join("backup"));
@@ -3006,9 +3195,13 @@ base_url = "https://aicode.cat"
         std::fs::write(dir.join("models.json"), "{}").unwrap();
 
         let mut lines = Vec::new();
+        let vault_key = VaultKey::create("a sufficiently long passphrase", &dir.join(".vault"))
+            .unwrap();
         let outcome = run_switch(
             ModelKind::Deepseek,
             target.to_str().unwrap(),
+            "sk-test",
+            &vault_key,
             "FakeCodexModel.exe",
             exe.to_str().unwrap(),
             &dir.join("backup"),
@@ -3036,6 +3229,13 @@ base_url = "https://aicode.cat"
         assert_eq!(parse_token(&out).as_deref(), Some("sk-new"));
         assert!(out.contains("name = \"deepseek\""));
         assert!(replace_token("[other]\nkey = 1\n", "sk").is_none());
+    }
+
+    #[test]
+    fn model_switch_injects_token_from_encrypted_app_data() {
+        let injected = inject_deepseek_token(DEEPSEEK_TEMPLATE, "sk-private").unwrap();
+        assert_eq!(parse_token(&injected).as_deref(), Some("sk-private"));
+        assert!(!DEEPSEEK_TEMPLATE.contains("sk-private"));
     }
 }
 

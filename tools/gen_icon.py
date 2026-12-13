@@ -38,7 +38,16 @@ AI_CUTOUT = [
 ]
 BADGE = (0.705, 0.700, 0.215)
 
-# 48–64px：保留徽章但去掉字，避免糊成一团
+# 16px：简化 AI 字形，尽量让任务栏小图标仍能辨认徽章。
+AI_TINY = [
+    (0.650, 0.825, 0.700, 0.675, 0.045),  # A 左腿
+    (0.700, 0.675, 0.750, 0.825, 0.045),  # A 右腿
+    (0.670, 0.775, 0.730, 0.775, 0.040),  # A 横
+    (0.805, 0.675, 0.805, 0.825, 0.045),  # I
+]
+BADGE_TINY = (0.755, 0.755, 0.225)
+
+# 24–32px：保留简洁 Z 与 AI 徽章，供任务栏和标题栏使用。
 Z_MEDIUM = [
     (0.175, 0.250, 0.575, 0.250, 0.115),
     (0.575, 0.250, 0.175, 0.620, 0.115),
@@ -46,7 +55,7 @@ Z_MEDIUM = [
 ]
 BADGE_MEDIUM = (0.720, 0.720, 0.195)
 
-# ≤32px：只留加粗居中的 Z
+# ≤16px：加粗 Z，配合简化 AI 徽章。
 Z_SMALL = [
     (0.255, 0.275, 0.745, 0.275, 0.140),
     (0.745, 0.275, 0.255, 0.725, 0.140),
@@ -56,10 +65,12 @@ Z_SMALL = [
 
 def params_for(size):
     """返回 (白色线段, 徽章内镂空线段, 白色圆)"""
+    if size <= 16:
+        return Z_SMALL, AI_TINY, BADGE_TINY
     if size <= 32:
-        return Z_SMALL, [], None
+        return Z_SMALL, AI_CUTOUT, BADGE_MEDIUM
     if size <= 64:
-        return Z_MEDIUM, [], BADGE_MEDIUM
+        return Z_MEDIUM, AI_CUTOUT, BADGE_MEDIUM
     return Z_BADGE, AI_CUTOUT, BADGE
 
 

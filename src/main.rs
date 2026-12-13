@@ -7,10 +7,13 @@ mod ui_theme;
 mod config;
 mod keychain;
 mod launcher;
+mod secure_store;
+mod backup_retention;
 
 use eframe::egui;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use zeroize::Zeroize;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[cfg(target_os = "macos")]
@@ -178,6 +181,25 @@ struct LauncherApp {
     kc_filter_tag:      String,
     kc_visible_fields:  HashSet<usize>,
     kc_pending_delete:  bool,
+    vault_meta_path:    std::path::PathBuf,
+    vault_key:          Option<secure_store::VaultKey>,
+    vault_last_activity: std::time::Instant,
+    vault_window_hidden: bool,
+    vault_password:     String,
+    vault_password_confirm: String,
+    vault_password_visible: bool,
+    vault_error:        String,
+    vault_setup_required: bool,
+    vault_metadata_missing: bool,
+    vault_can_recreate_metadata: bool,
+    export_path:        Option<std::path::PathBuf>,
+    export_password:    String,
+    export_password_confirm: String,
+    export_error:       String,
+    import_path:        Option<std::path::PathBuf>,
+    import_password:    String,
+    import_error:       String,
+    pending_import:     Option<VaultTransferPackage>,
     // Codex 换 Key
     codex_running:          bool,
     codex_rx:               Option<std::sync::mpsc::Receiver<codex::Event>>,
@@ -222,6 +244,55 @@ struct LauncherApp {
     codex_thread_page:       usize,
 }
 
+impl Drop for LauncherApp {
+    fn drop(&mut self) {
+        self.vault_password.zeroize();
+        self.vault_password_confirm.zeroize();
+        self.export_password.zeroize();
+        self.export_password_confirm.zeroize();
+        self.import_password.zeroize();
+        self.codex_deepseek_key.zeroize();
+        self.codex_current_key.zeroize();
+        self.codex_history_input.zeroize();
+        self.codex_history_source_input.zeroize();
+        self.config_mgr.data.global.codex_old_key.zeroize();
+        self.config_mgr.data.global.codex_new_key.zeroize();
+        self.config_mgr.data.global.codex_deepseek_key.zeroize();
+        for entry in &mut self.config_mgr.data.global.codex_key_history {
+            entry.key.zeroize();
+        }
+        for config in &mut self.config_mgr.data.configs {
+            config.key.zeroize();
+            for value in config.extra_env.values_mut() {
+                value.zeroize();
+            }
+        }
+        for entry in &mut self.keychain_mgr.data.entries {
+            for (name, value) in &mut entry.fields {
+                name.zeroize();
+                value.zeroize();
+            }
+        }
+        if let Some(form) = &mut self.form {
+            form.key.zeroize();
+            form.extra_env_text.zeroize();
+        }
+        if let Some(form) = &mut self.kc_edit_form {
+            for (name, value) in &mut form.fields {
+                name.zeroize();
+                value.zeroize();
+            }
+        }
+        if let Some(edit) = &mut self.codex_history_edit {
+            edit.key.zeroize();
+        }
+        if let Some(bundle) = &mut self.pending_import {
+            bundle.config_json.zeroize();
+            bundle.keychain_json.zeroize();
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct EditForm {
     id:             String,
@@ -255,12 +326,77 @@ struct CodexHistoryEdit {
     source: String,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct VaultTransferPackage {
+    format_version: u32,
+    config_json: Vec<u8>,
+    keychain_json: Vec<u8>,
+}
+
+impl Drop for VaultTransferPackage {
+    fn drop(&mut self) {
+        self.config_json.zeroize();
+        self.keychain_json.zeroize();
+    }
+}
+
 // ── 初始化 ────────────────────────────────────────────────────────────────────
 
 impl LauncherApp {
     fn new() -> Self {
         let config_mgr = config::ConfigManager::new(resolve_config_path());
         let keychain_mgr = keychain::KeychainManager::new(resolve_keychain_path());
+        let vault_meta_path = std::path::Path::new(&config_mgr.config_path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(".zysaitools-vault");
+        let data_paths = [
+            std::path::PathBuf::from(&config_mgr.config_path),
+            std::path::PathBuf::from(&keychain_mgr.config_path),
+        ];
+        let encrypted_data_exists = data_paths.iter().any(|path| {
+            secure_store::file_is_encrypted(path).unwrap_or(false)
+        });
+        let plain_data_exists = data_paths.iter().any(|path| {
+            path.is_file() && !secure_store::file_is_encrypted(path).unwrap_or(false)
+        });
+        let template = codex_model::app_template_path(codex_model::ModelKind::Deepseek);
+        let legacy_template_secret = std::fs::read_to_string(&template)
+            .ok()
+            .and_then(|text| codex_model::parse_token(&text))
+            .is_some();
+        let template_backup = template.with_extension("toml.bak");
+        let legacy_template_backup_secret = std::fs::read_to_string(&template_backup)
+            .ok()
+            .and_then(|text| codex_model::parse_token(&text))
+            .is_some();
+        let backup_root = std::path::Path::new(&config_mgr.config_path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("backup");
+        let sensitive_backup_paths = collect_sensitive_backup_paths(&backup_root).unwrap_or_default();
+        let encrypted_backup_exists = sensitive_backup_paths
+            .iter()
+            .any(|path| secure_store::file_is_encrypted(path).unwrap_or(false));
+        let template_backup = template.with_extension("toml.bak");
+        let encrypted_template_backup_exists = secure_store::file_is_encrypted(&template_backup)
+            .unwrap_or(false);
+        let legacy_backup_present = backup_root.is_dir()
+            && sensitive_backup_paths.iter().any(|path| {
+                secure_store::file_is_encrypted(path)
+                    .map(|encrypted| !encrypted)
+                    .unwrap_or(true)
+            });
+        let encrypted_data_exists = encrypted_data_exists
+            || encrypted_backup_exists
+            || encrypted_template_backup_exists;
+        let vault_metadata_missing = !vault_meta_path.is_file() && encrypted_data_exists;
+        let vault_can_recreate_metadata = vault_meta_path.is_file() && !encrypted_data_exists;
+        let vault_setup_required = !vault_meta_path.is_file()
+            || plain_data_exists
+            || legacy_template_secret
+            || legacy_template_backup_secret
+            || legacy_backup_present;
 
         // Windows 优先级：命令行参数(%V，右键菜单) > cwd(任何合法目录) > 配置记录的上次目录
         // macOS/Linux 优先级：命令行参数(Quick Action) > 配置记录的上次目录 > 合法 cwd
@@ -304,6 +440,25 @@ impl LauncherApp {
             kc_filter_tag:      String::new(),
             kc_visible_fields:  HashSet::new(),
             kc_pending_delete:  false,
+            vault_meta_path,
+            vault_key:          None,
+            vault_last_activity: std::time::Instant::now(),
+            vault_window_hidden: false,
+            vault_password:     String::new(),
+            vault_password_confirm: String::new(),
+            vault_password_visible: false,
+            vault_error:        String::new(),
+            vault_setup_required,
+            vault_metadata_missing,
+            vault_can_recreate_metadata,
+            export_path:        None,
+            export_password:    String::new(),
+            export_password_confirm: String::new(),
+            export_error:       String::new(),
+            import_path:        None,
+            import_password:    String::new(),
+            import_error:       String::new(),
+            pending_import:     None,
             codex_running:         false,
             codex_rx:              None,
             codex_log:             Vec::new(),
@@ -446,6 +601,867 @@ fn start_single_instance_accept_loop(listener: &UnixListener) -> Result<(), Stri
 // ── 业务逻辑 ──────────────────────────────────────────────────────────────────
 
 impl LauncherApp {
+    fn ui_vault_gate(&mut self, ctx: &egui::Context) {
+        let has_vault = self.vault_meta_path.is_file();
+        let first_setup = !has_vault;
+        let migration = has_vault && self.vault_setup_required;
+        let heading = if first_setup {
+            "为本机数据设置主密码"
+        } else if migration {
+            "完成本机数据加密"
+        } else {
+            "欢迎回来"
+        };
+        let password_label = if first_setup {
+            "设置主密码"
+        } else {
+            "主密码"
+        };
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.14).max(32.0));
+                ui.allocate_ui_with_layout(
+                    egui::vec2(520.0_f32.min(ui.available_width()), ui.available_height() * 0.82),
+                    egui::Layout::top_down(egui::Align::Center),
+                    |ui| {
+                        ui_theme::card(ui, |ui| {
+                            ui.set_min_width(480.0_f32.min(ui.available_width()));
+                            let palette = ui_theme::palette(ui.visuals().dark_mode);
+                            ui.with_layout(
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("◆  Z+AI TOOLS")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(palette.accent),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(if self.vault_metadata_missing {
+                                                "需要恢复"
+                                            } else if first_setup {
+                                                "首次设置"
+                                            } else if migration {
+                                                "安全迁移"
+                                            } else {
+                                                "本机保险箱"
+                                            })
+                                            .size(13.0)
+                                            .color(palette.text_secondary),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(ui_theme::SPACE_2);
+                            ui.heading(egui::RichText::new(heading).size(20.0).strong());
+                            ui.add_space(ui_theme::SPACE_1);
+                            let description = if self.vault_metadata_missing {
+                                "检测到加密数据，但校验文件缺失。为保护数据，程序已暂停写入。请从备份恢复校验文件后再解锁。"
+                            } else if first_setup {
+                                "主密码用于保护本机配置、密码记录和应用备份。设置后，每次启动都需要输入。"
+                            } else if migration {
+                                "输入你之前设置的主密码，程序会为旧数据创建加密备份并完成迁移。"
+                            } else {
+                                "输入主密码，解锁本机配置和密码记录。默认闲置 15 分钟自动锁定，可在“更多”中调整。"
+                            };
+                            ui.label(
+                                egui::RichText::new(description)
+                                    .size(14.0)
+                                    .color(palette.text_secondary),
+                            );
+
+                            if first_setup || migration {
+                                ui.add_space(ui_theme::SPACE_2);
+                                egui::Frame::none()
+                                    .fill(palette.surface_hover)
+                                    .rounding(egui::Rounding::same(ui_theme::RADIUS_CONTROL))
+                                    .inner_margin(egui::Margin::same(ui_theme::SPACE_3))
+                                    .show(ui, |ui| {
+                                        ui.label(egui::RichText::new("首次启用会自动完成").size(14.0).strong());
+                                        ui.add_space(ui_theme::SPACE_1);
+                                        ui.label(egui::RichText::new("• 备份当前数据，再加密配置与密码记录").size(13.0));
+                                        ui.label(egui::RichText::new("• 加密本软件生成的 Codex 备份").size(13.0));
+                                        ui.label(egui::RichText::new("• 保持 Codex 自己的原始配置格式").size(13.0));
+                                    });
+                            }
+
+                            ui.add_space(ui_theme::SPACE_3);
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(password_label).size(14.0).strong());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let reveal_label = if self.vault_password_visible {
+                                            "隐藏"
+                                        } else {
+                                            "显示"
+                                        };
+                                        if ui
+                                            .add_sized(
+                                                [56.0, 28.0],
+                                                egui::Button::new(egui::RichText::new(reveal_label).size(14.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.vault_password_visible = !self.vault_password_visible;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_sized(
+                                [ui.available_width(), 36.0],
+                                egui::TextEdit::singleline(&mut self.vault_password)
+                                    .password(!self.vault_password_visible)
+                                    .font(egui::FontId::proportional(14.0))
+                                    .vertical_align(egui::Align::Center)
+                                    .hint_text(if first_setup { "至少 12 个字符" } else { "输入主密码" })
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if first_setup {
+                                ui.add_space(ui_theme::SPACE_2);
+                                ui.label(egui::RichText::new("确认主密码").size(14.0).strong());
+                                ui.add_sized(
+                                    [ui.available_width(), 36.0],
+                                    egui::TextEdit::singleline(&mut self.vault_password_confirm)
+                                        .password(!self.vault_password_visible)
+                                        .font(egui::FontId::proportional(14.0))
+                                        .vertical_align(egui::Align::Center)
+                                        .hint_text("再次输入主密码")
+                                        .desired_width(f32::INFINITY),
+                                );
+                                let matching = !self.vault_password_confirm.is_empty()
+                                    && self.vault_password == self.vault_password_confirm;
+                                if !self.vault_password_confirm.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(if matching {
+                                            "两次输入一致"
+                                        } else {
+                                            "两次输入尚不一致"
+                                        })
+                                        .size(13.0)
+                                        .color(if matching { palette.success } else { palette.text_secondary }),
+                                    );
+                                }
+                            }
+                            if first_setup {
+                                ui.add_space(ui_theme::SPACE_1);
+                                ui.label(
+                                    egui::RichText::new("建议使用独特的长密码短语。忘记主密码后无法恢复加密数据。")
+                                        .size(14.0)
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                            }
+
+                            if !self.vault_error.is_empty() {
+                                ui.add_space(ui_theme::SPACE_2);
+                                egui::Frame::none()
+                                    .fill(palette.danger.gamma_multiply(0.12))
+                                    .rounding(egui::Rounding::same(ui_theme::RADIUS_CONTROL))
+                                    .inner_margin(egui::Margin::same(ui_theme::SPACE_2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(&self.vault_error)
+                                                .color(palette.danger),
+                                        );
+                                    });
+                            }
+
+                            ui.add_space(ui_theme::SPACE_3);
+                            let button_label = if self.vault_metadata_missing {
+                                "等待恢复加密库信息"
+                            } else if first_setup {
+                                "创建加密库并继续"
+                            } else if migration {
+                                "备份并迁移数据"
+                            } else {
+                                "解锁并继续"
+                            };
+                            let button = egui::Button::new(
+                                egui::RichText::new(button_label)
+                                    .size(14.0)
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(palette.accent)
+                            .min_size(egui::vec2(ui.available_width(), 44.0));
+                            let clicked = ui.with_layout(
+                                egui::Layout::top_down(egui::Align::Center),
+                                |ui| {
+                                    ui.add_enabled(!self.vault_metadata_missing, button)
+                                        .clicked()
+                                },
+                            ).inner;
+                            if clicked {
+                                self.activate_vault(self.vault_setup_required);
+                            }
+                                },
+                            );
+                        });
+                        ui.add_space(ui_theme::SPACE_2);
+                        ui.set_max_width(520.0_f32.min(ui.available_width()));
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                            ui.label(
+                                    egui::RichText::new("数据仅在本机解锁使用 · 跨设备请通过“更多”导出加密迁移包")
+                                    .size(13.0)
+                                    .color(ui_theme::palette(ui.visuals().dark_mode).text_tertiary),
+                            );
+                        });
+                    },
+                );
+            });
+        });
+    }
+
+    fn lock_vault(&mut self) {
+        if let Some(form) = &mut self.form {
+            form.key.zeroize();
+            form.extra_env_text.zeroize();
+        }
+        if let Some(form) = &mut self.kc_edit_form {
+            for (name, value) in &mut form.fields {
+                name.zeroize();
+                value.zeroize();
+            }
+        }
+        if let Some(edit) = &mut self.codex_history_edit {
+            edit.key.zeroize();
+        }
+        self.form = None;
+        self.kc_edit_form = None;
+        self.codex_history_edit = None;
+        self.codex_deepseek_key.zeroize();
+        self.codex_current_key.zeroize();
+        self.codex_history_input.zeroize();
+        self.codex_history_source_input.zeroize();
+        self.export_password.zeroize();
+        self.export_password_confirm.zeroize();
+        self.import_password.zeroize();
+        self.pending_import = None;
+        self.export_path = None;
+        self.import_path = None;
+        self.codex_log.clear();
+        self.codex_model_log.clear();
+        self.codex_deepseek_key_loaded = false;
+        self.codex_auto_loaded = false;
+        self.codex_model_auto_loaded = false;
+        self.codex_keys_visible = false;
+        self.codex_history_revealed.clear();
+        self.codex_current_key_err.clear();
+        self.codex_model_current.clear();
+        self.codex_model_current_err.clear();
+        self.codex_model_templates.clear();
+        self.kc_visible_fields.clear();
+        self.selected_id.clear();
+        self.kc_selected_id.clear();
+        self.vault_password.zeroize();
+        self.vault_password_confirm.zeroize();
+
+        let config_path = self.config_mgr.config_path.clone();
+        let keychain_path = self.keychain_mgr.config_path.clone();
+        self.vault_key = None;
+        self.config_mgr = config::ConfigManager::new(config_path);
+        self.keychain_mgr = keychain::KeychainManager::new(keychain_path);
+        self.vault_error = "闲置超时，已自动锁定。输入主密码继续。".into();
+        self.status = "本机数据已锁定".into();
+    }
+
+    fn activate_vault(&mut self, setup: bool) {
+        self.vault_error.clear();
+        if self.vault_password.trim().chars().count() < 12 {
+            self.vault_error = "主密码至少需要 12 个字符".into();
+            return;
+        }
+        if setup && self.vault_password != self.vault_password_confirm {
+            self.vault_error = "两次输入的主密码不一致".into();
+            return;
+        }
+
+        let key = if setup
+            && (!self.vault_meta_path.is_file() || self.vault_can_recreate_metadata)
+        {
+            secure_store::VaultKey::create(&self.vault_password, &self.vault_meta_path)
+        } else {
+            secure_store::VaultKey::unlock(&self.vault_password, &self.vault_meta_path)
+        };
+        let key = match key {
+            Ok(key) => key,
+            Err(error) => {
+                self.vault_error = error;
+                return;
+            }
+        };
+
+        let migration_marker = self
+            .vault_meta_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(".zysaitools-encrypted-v1");
+        if setup || !migration_marker.is_file() {
+            if let Err(error) = self.backup_legacy_data(&key) {
+                self.vault_error = format!("迁移前加密备份失败：{error}");
+                return;
+            }
+        }
+
+        let app_template_path = codex_model::app_template_path(codex_model::ModelKind::Deepseek);
+        let app_template_backup = app_template_path.with_extension("toml.bak");
+        let legacy_deepseek_token = [
+            app_template_path.clone(),
+            app_template_backup.clone(),
+        ]
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .find_map(|text| codex_model::parse_token(&text));
+        let mut config_mgr = config::ConfigManager::new(self.config_mgr.config_path.clone());
+        if let Err(error) = config_mgr.unlock(key.clone()) {
+            self.vault_error = error;
+            return;
+        }
+        if let Some(token) = legacy_deepseek_token {
+            if config_mgr.data.global.codex_deepseek_key.is_empty() {
+                config_mgr.data.global.codex_deepseek_key = token;
+                if let Err(error) = config_mgr.save() {
+                    self.vault_error = format!("保存 DeepSeek Token 到加密库失败：{error}");
+                    return;
+                }
+            }
+            if let Err(error) = codex_model::remove_template_token(
+                codex_model::ModelKind::Deepseek,
+            ) {
+                self.vault_error = format!("清理模型模板里的旧明文 Token 失败：{error}");
+                return;
+            }
+            if app_template_backup.is_file() {
+                if let Err(error) = secure_store::encrypt_legacy_file(&app_template_backup, &key) {
+                    self.vault_error = format!("加密旧模板备份失败：{error}");
+                    return;
+                }
+            }
+        }
+        let mut keychain_mgr = keychain::KeychainManager::new(self.keychain_mgr.config_path.clone());
+        if let Err(error) = keychain_mgr.unlock(key.clone()) {
+            self.vault_error = error;
+            return;
+        }
+
+        let arg_dir = std::env::args()
+            .nth(1)
+            .filter(|path| std::path::Path::new(path).is_dir());
+        let cwd = std::env::current_dir()
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let saved_dir = config_mgr.data.global.last_directory.clone();
+        let last_dir = initial_working_directory(arg_dir, &cwd, &saved_dir);
+        let (selected_id, form) = config_mgr
+            .find_default_config()
+            .map(|config| (config.id.clone(), Some(cfg_to_form(config, &last_dir))))
+            .unwrap_or_default();
+
+        let retention_warnings = enforce_backup_retention(
+            &config_mgr.config_path,
+            &keychain_mgr.config_path,
+            &config_mgr.data.global.backup_directory,
+        );
+
+        self.config_mgr = config_mgr;
+        self.keychain_mgr = keychain_mgr;
+        self.selected_id = selected_id;
+        self.form = form;
+        self.vault_key = Some(key);
+        self.vault_last_activity = std::time::Instant::now();
+        self.vault_window_hidden = false;
+        self.vault_setup_required = false;
+        self.vault_metadata_missing = false;
+        self.vault_can_recreate_metadata = false;
+        self.vault_password.zeroize();
+        self.vault_password_confirm.zeroize();
+        self.vault_error.clear();
+        self.status = if retention_warnings.is_empty() {
+            "加密数据已解锁".into()
+        } else {
+            format!("加密数据已解锁，但有 {} 项旧备份未能清理", retention_warnings.len())
+        };
+    }
+
+    fn backup_legacy_data(&mut self, key: &secure_store::VaultKey) -> Result<(), String> {
+        let config_path = std::path::Path::new(&self.config_mgr.config_path);
+        let data_dir = config_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let backup_dir = data_dir
+            .join("backup")
+            .join(format!("pre-encryption_{}", local_timestamp()));
+        let mut found_legacy = false;
+
+        let mut sources = vec![
+            config_path.to_path_buf(),
+            std::path::PathBuf::from(&self.keychain_mgr.config_path),
+        ];
+        let template = codex_model::app_template_path(codex_model::ModelKind::Deepseek);
+        if template.is_file() {
+            sources.push(template.with_extension("toml.bak"));
+            sources.push(template);
+        }
+        let mut unique_sources = HashSet::new();
+        sources.retain(|path| unique_sources.insert(path.clone()));
+
+        for (index, source) in sources.into_iter().enumerate() {
+            if !source.is_file() {
+                continue;
+            }
+            let bytes = zeroize::Zeroizing::new(
+                std::fs::read(&source)
+                    .map_err(|e| format!("读取 {} 失败：{e}", source.display()))?,
+            );
+            let encrypted = if secure_store::is_encrypted(&bytes) {
+                let _verified_plaintext = key.decrypt(&bytes)?;
+                bytes.to_vec()
+            } else {
+                found_legacy = true;
+                key.encrypt(&bytes)?
+            };
+            let file_name = source
+                .file_name()
+                .ok_or_else(|| format!("无效文件路径：{}", source.display()))?;
+            let destination = backup_dir.join(format!("{index}_{}.enc", file_name.to_string_lossy()));
+            secure_store::write_atomic(&destination, &encrypted)?;
+            let saved = std::fs::read(&destination)
+                .map_err(|e| format!("读取备份 {} 失败：{e}", destination.display()))?;
+            let saved_plaintext = key.decrypt(&saved)?;
+            let copied_plaintext = key.decrypt(&encrypted)?;
+            if saved_plaintext.as_slice() != copied_plaintext.as_slice() {
+                return Err(format!("备份校验失败：{}", destination.display()));
+            }
+        }
+
+        #[derive(serde::Deserialize)]
+        struct BackupDirectoryConfig {
+            #[serde(default)]
+            global: BackupDirectoryGlobal,
+        }
+        #[derive(Default, serde::Deserialize)]
+        struct BackupDirectoryGlobal {
+            #[serde(default)]
+            backup_directory: String,
+        }
+
+        let config_plain = secure_store::read_or_migrate(config_path, key)?;
+        let imported_config = match config_plain {
+            Some(bytes) => Some(serde_json::from_slice::<BackupDirectoryConfig>(&bytes)
+                .map_err(|error| format!("解析配置以定位额外备份目录失败：{error}"))?),
+            None => None,
+        };
+        let mut backup_roots = vec![(data_dir.join("backup"), true)];
+        if let Some(extra) = imported_config
+            .as_ref()
+            .map(|config| config.global.backup_directory.trim())
+            .filter(|path| !path.is_empty())
+        {
+            let extra_root = std::path::PathBuf::from(extra);
+            if !backup_roots.iter().any(|(root, _)| root == &extra_root) {
+                backup_roots.push((extra_root, false));
+            }
+        }
+
+        let mut history_sources = Vec::new();
+        for (root_index, (root, recursive)) in backup_roots.iter().enumerate() {
+            if root.is_dir() {
+                let paths = if *recursive {
+                    collect_sensitive_backup_paths(root)?
+                } else {
+                    collect_sensitive_extra_backup_files(root)?
+                };
+                for source in paths {
+                    history_sources.push((root_index, root.clone(), source));
+                }
+            }
+        }
+
+        let mut pending_encryption: Vec<(
+            std::path::PathBuf,
+            zeroize::Zeroizing<Vec<u8>>,
+        )> = Vec::new();
+        for (index, (root_index, root, source)) in history_sources.into_iter().enumerate() {
+                let bytes = zeroize::Zeroizing::new(
+                    std::fs::read(&source)
+                        .map_err(|e| format!("读取旧备份 {} 失败：{e}", source.display()))?,
+                );
+                let was_encrypted = secure_store::is_encrypted(&bytes);
+                let encrypted = if was_encrypted {
+                    let _verified_plaintext = key.decrypt(&bytes)?;
+                    bytes.to_vec()
+                } else {
+                    found_legacy = true;
+                    key.encrypt(&bytes)?
+                };
+                let relative = source
+                    .strip_prefix(&root)
+                    .map_err(|e| format!("解析旧备份路径失败：{e}"))?;
+                let destination = backup_dir
+                    .join("history")
+                    .join(format!("{root_index}_{index}_{}.enc", relative.file_name().unwrap_or_default().to_string_lossy()));
+                secure_store::write_atomic(&destination, &encrypted)?;
+                let saved = std::fs::read(&destination)
+                    .map_err(|e| format!("读取加密备份 {} 失败：{e}", destination.display()))?;
+                let saved_plaintext = key.decrypt(&saved)?;
+                let copied_plaintext = key.decrypt(&encrypted)?;
+                if saved_plaintext.as_slice() != copied_plaintext.as_slice() {
+                    return Err(format!("历史备份校验失败：{}", destination.display()));
+                }
+                if !was_encrypted {
+                    pending_encryption.push((source, bytes));
+                }
+        }
+        for (source, bytes) in pending_encryption {
+            secure_store::write_encrypted(&source, key, &bytes)?;
+            }
+
+        if found_legacy {
+            self.status = format!("已创建加密迁移备份：{}", backup_dir.display());
+        }
+        let marker = data_dir.join(".zysaitools-encrypted-v1");
+        secure_store::write_atomic(&marker, b"1")?;
+        Ok(())
+    }
+
+    fn ui_transfer_dialogs(&mut self, ctx: &egui::Context) {
+        if self.export_path.is_some() {
+            egui::Window::new("导出加密迁移包")
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label("为迁移包设置密码。另一台机器导入时需要输入此密码。建议与本机主密码不同。 ");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.export_password)
+                            .password(true)
+                            .hint_text("至少 12 个字符")
+                            .desired_width(300.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.export_password_confirm)
+                            .password(true)
+                            .hint_text("再次输入")
+                            .desired_width(300.0),
+                    );
+                    if !self.export_error.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&self.export_error)
+                                .color(ui_theme::palette(ui.visuals().dark_mode).danger),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("导出").clicked() {
+                            self.write_transfer_package();
+                        }
+                        if ui.button("取消").clicked() {
+                            self.export_path = None;
+                            self.export_password.zeroize();
+                            self.export_password_confirm.zeroize();
+                            self.export_error.clear();
+                        }
+                    });
+                });
+        }
+
+        if self.import_path.is_some() && self.pending_import.is_none() {
+            egui::Window::new("解密迁移包")
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label("输入导出迁移包时设置的密码。导入前会自动加密备份本机数据。 ");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.import_password)
+                            .password(true)
+                            .hint_text("迁移包密码")
+                            .desired_width(300.0),
+                    );
+                    if !self.import_error.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&self.import_error)
+                                .color(ui_theme::palette(ui.visuals().dark_mode).danger),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("解密并预览").clicked() {
+                            self.preview_transfer_package();
+                        }
+                        if ui.button("取消").clicked() {
+                            self.clear_import_dialog();
+                        }
+                    });
+                });
+        }
+
+        if self.pending_import.is_some() {
+            egui::Window::new("确认导入迁移包")
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    if let Some(bundle) = &self.pending_import {
+                        let config = serde_json::from_slice::<config::LauncherConfigData>(
+                            &bundle.config_json,
+                        );
+                        let keychain = serde_json::from_slice::<keychain::KeychainData>(
+                            &bundle.keychain_json,
+                        );
+                        if let (Ok(config), Ok(keychain)) = (config, keychain) {
+                            ui.label(format!(
+                                "将替换为 {} 个配置、{} 条密码记录和 {} 条 Codex Key 记录。",
+                                config.configs.len(),
+                                keychain.entries.len(),
+                                config.global.codex_key_history.len()
+                            ));
+                            ui.label("本机 Codex 文件路径、进程设置和最近工作目录会保留当前机器的值。导入后需要重新选择默认配置（若原默认项不存在）。");
+                        }
+                    }
+                    if !self.import_error.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&self.import_error)
+                                .color(ui_theme::palette(ui.visuals().dark_mode).danger),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("备份本机并导入").clicked() {
+                            self.apply_transfer_package();
+                        }
+                        if ui.button("取消").clicked() {
+                            self.clear_import_dialog();
+                        }
+                    });
+                });
+        }
+    }
+
+    fn write_transfer_package(&mut self) {
+        self.export_error.clear();
+        if self.export_password.trim().chars().count() < 12 {
+            self.export_error = "迁移包密码至少需要 12 个字符".into();
+            return;
+        }
+        if self.export_password != self.export_password_confirm {
+            self.export_error = "两次输入的迁移包密码不一致".into();
+            return;
+        }
+        let Some(path) = self.export_path.clone() else {
+            return;
+        };
+        #[derive(serde::Serialize)]
+        struct TransferPackageRef<'a> {
+            format_version: u32,
+            config_json: &'a [u8],
+            keychain_json: &'a [u8],
+        }
+
+        let config_json = zeroize::Zeroizing::new(match serde_json::to_vec(&self.config_mgr.data) {
+            Ok(data) => data,
+            Err(error) => {
+                self.export_error = format!("序列化配置失败：{error}");
+                return;
+            }
+        });
+        let keychain_json = zeroize::Zeroizing::new(match serde_json::to_vec(&self.keychain_mgr.data) {
+            Ok(data) => data,
+            Err(error) => {
+                self.export_error = format!("序列化密码库失败：{error}");
+                return;
+            }
+        });
+        let bundle = TransferPackageRef {
+            format_version: 1,
+            config_json: &config_json,
+            keychain_json: &keychain_json,
+        };
+        let plaintext = zeroize::Zeroizing::new(match serde_json::to_vec(&bundle) {
+            Ok(data) => data,
+            Err(error) => {
+                self.export_error = format!("生成迁移包失败：{error}");
+                return;
+            }
+        });
+        let encrypted = match secure_store::encrypt_export(&self.export_password, &plaintext) {
+            Ok(data) => data,
+            Err(error) => {
+                self.export_error = error;
+                return;
+            }
+        };
+        if let Err(error) = secure_store::write_atomic(&path, &encrypted) {
+            self.export_error = format!("写入迁移包失败：{error}");
+            return;
+        }
+        self.status = format!("✅ 已导出加密迁移包：{}", path.display());
+        self.export_path = None;
+        self.export_password.zeroize();
+        self.export_password_confirm.zeroize();
+        self.export_error.clear();
+    }
+
+    fn preview_transfer_package(&mut self) {
+        self.import_error.clear();
+        let Some(path) = self.import_path.as_ref() else {
+            return;
+        };
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.import_error = format!("读取迁移包失败：{error}");
+                return;
+            }
+        };
+        let plaintext = match secure_store::decrypt_export(&self.import_password, &bytes) {
+            Ok(data) => data,
+            Err(error) => {
+                self.import_error = error;
+                return;
+            }
+        };
+        let bundle: VaultTransferPackage = match serde_json::from_slice::<VaultTransferPackage>(&plaintext) {
+            Ok(bundle) if bundle.format_version == 1 => bundle,
+            Ok(_) => {
+                self.import_error = "迁移包版本不支持".into();
+                return;
+            }
+            Err(error) => {
+                self.import_error = format!("迁移包内容损坏：{error}");
+                return;
+            }
+        };
+        if let Err(error) = serde_json::from_slice::<config::LauncherConfigData>(&bundle.config_json) {
+            self.import_error = format!("迁移包配置校验失败：{error}");
+            return;
+        }
+        if let Err(error) = serde_json::from_slice::<keychain::KeychainData>(&bundle.keychain_json) {
+            self.import_error = format!("迁移包密码库校验失败：{error}");
+            return;
+        }
+        self.pending_import = Some(bundle);
+        self.import_error.clear();
+    }
+
+    fn apply_transfer_package(&mut self) {
+        let Some(bundle) = self.pending_import.take() else {
+            return;
+        };
+        let mut imported_config: config::LauncherConfigData =
+            match serde_json::from_slice(&bundle.config_json) {
+                Ok(data) => data,
+                Err(error) => {
+                    self.import_error = format!("配置解析失败：{error}");
+                    self.pending_import = Some(bundle);
+                    return;
+                }
+            };
+        let imported_keychain: keychain::KeychainData =
+            match serde_json::from_slice(&bundle.keychain_json) {
+                Ok(data) => data,
+                Err(error) => {
+                    self.import_error = format!("密码库解析失败：{error}");
+                    self.pending_import = Some(bundle);
+                    return;
+                }
+            };
+        imported_config.global.last_directory = self.config_mgr.data.global.last_directory.clone();
+        imported_config.global.backup_directory = self.config_mgr.data.global.backup_directory.clone();
+        imported_config.global.vault_lock_timeout_minutes = self
+            .config_mgr
+            .data
+            .global
+            .vault_lock_timeout_minutes;
+        imported_config.global.codex_auth_path = self.config_mgr.data.global.codex_auth_path.clone();
+        imported_config.global.codex_config_path = self.config_mgr.data.global.codex_config_path.clone();
+        imported_config.global.codex_process_name = self.config_mgr.data.global.codex_process_name.clone();
+        imported_config.global.codex_app_id = self.config_mgr.data.global.codex_app_id.clone();
+        if !imported_config.configs.iter().any(|item| item.id == imported_config.global.default_config) {
+            imported_config.global.default_config.clear();
+        }
+
+        let backup_message = match backup_data_files(
+            &self.config_mgr.config_path,
+            &self.keychain_mgr.config_path,
+            None,
+        ) {
+            Ok(message) => message,
+            Err(error) => {
+                self.import_error = format!("导入前备份本机数据失败：{error}");
+                self.pending_import = Some(bundle);
+                return;
+            }
+        };
+        let key = match self.config_mgr.vault_key() {
+            Ok(key) => key,
+            Err(error) => {
+                self.import_error = error;
+                self.pending_import = Some(bundle);
+                return;
+            }
+        };
+        let config_bytes = zeroize::Zeroizing::new(match serde_json::to_vec_pretty(&imported_config) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.import_error = format!("导入配置序列化失败：{error}");
+                self.pending_import = Some(bundle);
+                return;
+            }
+        });
+        let keychain_bytes = zeroize::Zeroizing::new(match serde_json::to_vec_pretty(&imported_keychain) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.import_error = format!("导入密码库序列化失败：{error}");
+                self.pending_import = Some(bundle);
+                return;
+            }
+        });
+        let config_path = std::path::Path::new(&self.config_mgr.config_path);
+        let keychain_path = std::path::Path::new(&self.keychain_mgr.config_path);
+        let old_config = std::fs::read(config_path).ok();
+        let old_keychain = std::fs::read(keychain_path).ok();
+        if let Err(error) = secure_store::write_encrypted(config_path, &key, &config_bytes) {
+            self.import_error = format!("写入导入配置失败：{error}");
+            self.pending_import = Some(bundle);
+            return;
+        }
+        if let Err(error) = secure_store::write_encrypted(keychain_path, &key, &keychain_bytes) {
+            if let Some(old_config) = old_config.as_deref() {
+                let _ = secure_store::write_atomic(config_path, old_config);
+            }
+            if let Some(old_keychain) = old_keychain.as_deref() {
+                let _ = secure_store::write_atomic(keychain_path, old_keychain);
+            }
+            self.import_error = format!("写入导入密码库失败，已尝试恢复本机数据：{error}");
+            self.pending_import = Some(bundle);
+            return;
+        }
+
+        self.config_mgr.data = imported_config;
+        self.keychain_mgr.data = imported_keychain;
+        self.selected_id = self.config_mgr.data.global.default_config.clone();
+        self.form = self.config_mgr.find_config(&self.selected_id)
+            .cloned()
+            .map(|config| cfg_to_form(&config, &self.config_mgr.data.global.last_directory));
+        self.kc_selected_id.clear();
+        self.kc_edit_form = None;
+        self.codex_deepseek_key = self.config_mgr.data.global.codex_deepseek_key.clone();
+        self.codex_deepseek_key_loaded = true;
+        self.codex_model_auto_loaded = false;
+        self.codex_auto_loaded = false;
+        self.codex_refresh_current();
+        self.refresh_codex_model_templates();
+        self.refresh_codex_model_snapshots();
+        self.status = format!("✅ 导入完成，本机数据已备份。{}", backup_message);
+        self.clear_import_dialog();
+    }
+
+    fn clear_import_dialog(&mut self) {
+        self.import_path = None;
+        self.export_password.zeroize();
+        self.export_password_confirm.zeroize();
+        self.import_password.zeroize();
+        self.import_error.clear();
+        self.pending_import = None;
+    }
+
     fn save(&mut self) {
         let form = match &self.form { Some(f) => f.clone(), None => return };
         if form.name.trim().is_empty() {
@@ -455,10 +1471,16 @@ impl LauncherApp {
         let cfg = form_to_cfg(&form);
         let name = cfg.name.clone();
         if self.config_mgr.find_config(&cfg.id).is_some() {
-            self.config_mgr.update_config(&cfg.id.clone(), cfg.clone());
+            if let Err(error) = self.config_mgr.update_config(&cfg.id.clone(), cfg.clone()) {
+                self.status = format!("❌ 保存失败：{error}");
+                return;
+            }
             self.status = format!("已更新：{}", name);
         } else {
-            self.config_mgr.add_config(cfg.clone());
+            if let Err(error) = self.config_mgr.add_config(cfg.clone()) {
+                self.status = format!("❌ 保存失败：{error}");
+                return;
+            }
             // add_config 会为空 id 生成新值，但传入的 cfg 不会被修改，需要从已保存的数据中获取
             self.selected_id = self.config_mgr.data.configs.last()
                 .map(|c| c.id.clone())
@@ -478,7 +1500,10 @@ impl LauncherApp {
         let id   = self.selected_id.clone();
         let name = self.config_mgr.find_config(&id)
             .map(|c| c.name.clone()).unwrap_or_default();
-        self.config_mgr.delete_config(&id);
+        if let Err(error) = self.config_mgr.delete_config(&id) {
+            self.status = format!("❌ 删除失败：{error}");
+            return;
+        }
         self.selected_id.clear();
         self.form           = None;
         self.pending_delete = false;
@@ -896,40 +1921,55 @@ impl LauncherApp {
                         id: form.id.clone(),
                         name: form.name.trim().to_string(),
                         tags,
-                        fields: form.fields.into_iter()
+                        fields: form.fields.clone().into_iter()
                             .filter(|(k, _)| k == KEYCHAIN_SEPARATOR_MARKER || !k.trim().is_empty())
                             .collect(),
                     };
                     let name = entry.name.clone();
                     if entry.id.is_empty() {
                         // 新增
-                        self.keychain_mgr.add_entry(entry);
-                        if let Some(last) = self.keychain_mgr.data.entries.last() {
-                            self.kc_selected_id = last.id.clone();
-                            // 保存后重新填充表单以获得 id
-                            self.kc_edit_form = Some(KcEditForm {
-                                id: last.id.clone(),
-                                name: last.name.clone(),
-                                tags_text: last.tags.join(", "),
-                                fields: last.fields.clone(),
-                            });
+                        match self.keychain_mgr.add_entry(entry) {
+                            Err(error) => {
+                                self.status = format!("❌ 保存失败：{error}");
+                                self.kc_edit_form = Some(form);
+                            }
+                            Ok(()) => {
+                                if let Some(last) = self.keychain_mgr.data.entries.last() {
+                                    self.kc_selected_id = last.id.clone();
+                                    // 保存后重新填充表单以获得 id
+                                    self.kc_edit_form = Some(KcEditForm {
+                                        id: last.id.clone(),
+                                        name: last.name.clone(),
+                                        tags_text: last.tags.join(", "),
+                                        fields: last.fields.clone(),
+                                    });
+                                }
+                                self.status = format!("已新增：{}", name);
+                                self.kc_visible_fields.clear();
+                            }
                         }
-                        self.status = format!("已新增：{}", name);
                     } else {
                         let id = entry.id.clone();
-                        self.keychain_mgr.update_entry(&id, entry);
-                        // 保存后刷新表单
-                        if let Some(saved) = self.keychain_mgr.find_entry(&id).cloned() {
-                            self.kc_edit_form = Some(KcEditForm {
-                                id: saved.id,
-                                name: saved.name,
-                                tags_text: saved.tags.join(", "),
-                                fields: saved.fields,
-                            });
+                        match self.keychain_mgr.update_entry(&id, entry) {
+                            Err(error) => {
+                                self.status = format!("❌ 保存失败：{error}");
+                                self.kc_edit_form = Some(form);
+                            }
+                            Ok(()) => {
+                                // 保存后刷新表单
+                                if let Some(saved) = self.keychain_mgr.find_entry(&id).cloned() {
+                                    self.kc_edit_form = Some(KcEditForm {
+                                        id: saved.id,
+                                        name: saved.name,
+                                        tags_text: saved.tags.join(", "),
+                                        fields: saved.fields,
+                                    });
+                                }
+                                self.status = format!("已更新：{}", name);
+                                self.kc_visible_fields.clear();
+                            }
                         }
-                        self.status = format!("已更新：{}", name);
                     }
-                    self.kc_visible_fields.clear();
                 }
             }
         }
@@ -939,7 +1979,11 @@ impl LauncherApp {
         if do_delete_confirm {
             let name = self.keychain_mgr.find_entry(&self.kc_selected_id)
                 .map(|e| e.name.clone()).unwrap_or_default();
-            self.keychain_mgr.delete_entry(&self.kc_selected_id);
+            if let Err(error) = self.keychain_mgr.delete_entry(&self.kc_selected_id) {
+                self.status = format!("❌ 删除失败：{error}");
+                self.kc_pending_delete = false;
+                return;
+            }
             self.kc_selected_id.clear();
             self.kc_pending_delete = false;
             self.kc_edit_form = None;
@@ -1696,7 +2740,7 @@ impl LauncherApp {
     fn codex_refresh_current(&mut self) {
         match codex::read_current_key(&self.config_mgr.data.global.codex_auth_path) {
             Ok(key) => {
-                self.codex_current_key = key;
+                self.codex_current_key = key.to_string();
                 self.codex_current_key_err.clear();
             }
             Err(e) => {
@@ -1752,6 +2796,13 @@ impl LauncherApp {
         }
 
         let backup_dir = self.codex_backup_dir();
+        let vault_key = match self.config_mgr.vault_key() {
+            Ok(key) => key,
+            Err(error) => {
+                self.status = format!("❌ 无法读取加密密钥：{error}");
+                return;
+            }
+        };
 
         let req = codex::Request {
             auth_path: self.config_mgr.data.global.codex_auth_path.clone(),
@@ -1760,6 +2811,7 @@ impl LauncherApp {
             backup_dir,
             old_key,
             new_key,
+            vault_key: vault_key.clone(),
         };
 
         let (tx, rx) = std::sync::mpsc::channel::<codex::Event>();
@@ -1777,7 +2829,12 @@ impl LauncherApp {
             // 对调结果直接落盘，不依赖窗口是否可见 / 是否还在轮询
             if outcome.success && outcome.key_changed {
                 if let Err(e) =
-                    config::set_codex_key_slots(&config_path, &outcome.new_used, &outcome.old_used)
+                    config::set_codex_key_slots(
+                        &config_path,
+                        &outcome.new_used,
+                        &outcome.old_used,
+                        &vault_key,
+                    )
                 {
                     let _ = tx.send(codex::Event::Log(format!(
                         "⚠ 后台保存「当前 key / 替换为」失败：{}",
@@ -1801,6 +2858,13 @@ impl LauncherApp {
             self.status = "❌ 备份目录里没有可恢复的 auth.json 备份".into();
             return;
         };
+        let vault_key = match self.config_mgr.vault_key() {
+            Ok(key) => key,
+            Err(error) => {
+                self.status = format!("❌ 无法读取加密密钥：{error}");
+                return;
+            }
+        };
 
         let req = codex::RestoreRequest {
             auth_path: self.config_mgr.data.global.codex_auth_path.clone(),
@@ -1808,6 +2872,7 @@ impl LauncherApp {
             app_id: self.config_mgr.data.global.codex_app_id.clone(),
             backup_dir,
             backup_file,
+            vault_key,
         };
 
         let (tx, rx) = std::sync::mpsc::channel::<codex::Event>();
@@ -1921,9 +2986,7 @@ impl LauncherApp {
         }
         if !self.codex_deepseek_key_loaded {
             self.codex_deepseek_key_loaded = true;
-            if let Ok(k) = codex_model::read_template_token(codex_model::ModelKind::Deepseek) {
-                self.codex_deepseek_key = k;
-            }
+            self.codex_deepseek_key = self.config_mgr.data.global.codex_deepseek_key.clone();
         }
 
         let mut do_refresh = false;
@@ -2537,22 +3600,19 @@ impl LauncherApp {
             self.status = "已刷新 config.toml / 模板状态".into();
         }
         if do_reload_ds_key {
-            match codex_model::read_template_token(codex_model::ModelKind::Deepseek) {
-                Ok(k) => {
-                    self.codex_deepseek_key = k;
-                    self.status = "已重新读取 DeepSeek key".into();
-                }
-                Err(e) => self.status = format!("❌ {e}"),
-            }
+            self.codex_deepseek_key = self.config_mgr.data.global.codex_deepseek_key.clone();
+            self.status = "已重新读取加密保存的 DeepSeek key".into();
         }
         if do_save_ds_key {
-            let key = self.codex_deepseek_key.clone();
-            match codex_model::write_template_token(codex_model::ModelKind::Deepseek, &key) {
-                Ok(path) => {
-                    self.status = format!("✅ DeepSeek key 已写入 {}", path.display());
-                    self.refresh_codex_model_templates();
+            let key = self.codex_deepseek_key.trim().to_string();
+            if key.is_empty() {
+                self.status = "❌ DeepSeek key 不能为空".into();
+            } else {
+                self.config_mgr.data.global.codex_deepseek_key = key;
+                match self.config_mgr.save() {
+                    Ok(()) => self.status = "✅ DeepSeek key 已加密保存".into(),
+                    Err(error) => self.status = format!("❌ 保存失败：{error}"),
                 }
-                Err(e) => self.status = format!("❌ 保存失败：{e}"),
             }
         }
         if let Some(kind) = ask {
@@ -2651,8 +3711,16 @@ impl LauncherApp {
             .map(|p| p.join("backup"))
             .unwrap_or_else(|| std::path::PathBuf::from("backup"));
         let config_path = self.config_mgr.data.global.codex_config_path.clone();
+        let deepseek_key = self.config_mgr.data.global.codex_deepseek_key.clone();
         let process_name = self.config_mgr.data.global.codex_process_name.clone();
         let app_id = self.config_mgr.data.global.codex_app_id.clone();
+        let vault_key = match self.config_mgr.vault_key() {
+            Ok(key) => key,
+            Err(error) => {
+                self.status = format!("❌ 无法读取加密密钥：{error}");
+                return;
+            }
+        };
 
         let (tx, rx) = std::sync::mpsc::channel::<codex_model::Event>();
         self.codex_model_rx = Some(rx);
@@ -2681,6 +3749,8 @@ impl LauncherApp {
             let outcome = codex_model::run_switch(
                 kind,
                 &config_path,
+                &deepseek_key,
+                &vault_key,
                 &process_name,
                 &app_id,
                 &backup_dir,
@@ -2714,6 +3784,13 @@ impl LauncherApp {
         let config_path = self.config_mgr.data.global.codex_config_path.clone();
         let process_name = self.config_mgr.data.global.codex_process_name.clone();
         let app_id = self.config_mgr.data.global.codex_app_id.clone();
+        let vault_key = match self.config_mgr.vault_key() {
+            Ok(key) => key,
+            Err(error) => {
+                self.status = format!("❌ 无法读取加密密钥：{error}");
+                return;
+            }
+        };
 
         let (tx, rx) = std::sync::mpsc::channel::<codex_model::Event>();
         self.codex_model_rx = Some(rx);
@@ -2732,6 +3809,7 @@ impl LauncherApp {
                 &process_name,
                 &app_id,
                 &backup_dir,
+                &vault_key,
                 &mut send,
             );
             let _ = tx.send(codex_model::Event::Done(outcome));
@@ -2836,6 +3914,57 @@ impl eframe::App for LauncherApp {
                 let x = ((mon.x - w) * 0.5).max(0.0);
                 let y = ((mon.y - h) * 0.5 - 30.0).max(0.0);
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+            }
+        }
+
+        if self.vault_key.is_none() {
+            self.ui_vault_gate(ctx);
+            return;
+        }
+
+        let timeout = idle_lock_timeout(
+            self.config_mgr
+                .data
+                .global
+                .vault_lock_timeout_minutes,
+        );
+        if self.vault_window_hidden {
+            self.vault_window_hidden = false;
+            if timeout.is_some_and(|limit| self.vault_last_activity.elapsed() >= limit) {
+                self.lock_vault();
+                self.ui_vault_gate(ctx);
+                return;
+            }
+        }
+
+        let user_activity = ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .any(|event| {
+                    !matches!(
+                        event,
+                        egui::Event::PointerGone
+                            | egui::Event::PointerMoved(_)
+                            | egui::Event::MouseMoved(_)
+                    )
+                })
+        });
+        if user_activity {
+            self.vault_last_activity = std::time::Instant::now();
+        }
+        if let Some(timeout) = timeout {
+            let elapsed = self.vault_last_activity.elapsed();
+            if elapsed >= timeout {
+                if self.codex_running || self.codex_model_running {
+                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                } else {
+                    self.lock_vault();
+                    self.ui_vault_gate(ctx);
+                    return;
+                }
+            } else {
+                ctx.request_repaint_after(timeout - elapsed);
             }
         }
 
@@ -3011,7 +4140,9 @@ impl eframe::App for LauncherApp {
         #[cfg(windows)]
         if ctx.input(|i| i.viewport().close_requested()) && self.tray_icon.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.vault_last_activity = std::time::Instant::now();
             unsafe { ShowWindow(self.hwnd, SW_HIDE); }
+            self.vault_window_hidden = true;
         }
 
         // 主题
@@ -3088,6 +4219,72 @@ impl eframe::App for LauncherApp {
                                 }
                             }
                             ui.separator();
+                            ui.menu_button("闲置自动锁定", |ui| {
+                                let mut timeout = self
+                                    .config_mgr
+                                    .data
+                                    .global
+                                    .vault_lock_timeout_minutes;
+                                let original_timeout = timeout;
+                                let presets = [1_u32, 5, 10, 15, 30, 60];
+                                let selected_text = match timeout {
+                                    None => "不锁定".to_string(),
+                                    Some(minutes) if presets.contains(&minutes) => {
+                                        format!("{minutes} 分钟")
+                                    }
+                                    Some(_) => "自定义".to_string(),
+                                };
+                                let mut changed = false;
+                                egui::ComboBox::from_id_salt("vault_lock_timeout")
+                                    .selected_text(selected_text)
+                                    .show_ui(ui, |ui| {
+                                        changed |= ui
+                                            .selectable_value(&mut timeout, None, "不锁定")
+                                            .changed();
+                                        for minutes in presets {
+                                            changed |= ui
+                                                .selectable_value(
+                                                    &mut timeout,
+                                                    Some(minutes),
+                                                    format!("{minutes} 分钟"),
+                                                )
+                                                .changed();
+                                        }
+                                        changed |= ui
+                                            .selectable_value(&mut timeout, Some(20), "自定义")
+                                            .changed();
+                                    });
+                                if let Some(minutes) = timeout {
+                                    if !presets.contains(&minutes) {
+                                        let mut custom_minutes = minutes.clamp(1, 1440);
+                                        ui.horizontal(|ui| {
+                                            ui.label("自定义分钟数");
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut custom_minutes)
+                                                        .range(1..=1440),
+                                                )
+                                                .changed()
+                                            {
+                                                timeout = Some(custom_minutes);
+                                                changed = true;
+                                            }
+                                        });
+                                    }
+                                }
+                                if changed {
+                                    self.config_mgr.data.global.vault_lock_timeout_minutes = timeout;
+                                    match self.config_mgr.save() {
+                                        Ok(()) => {
+                                            self.status = "✅ 闲置自动锁定设置已保存".into();
+                                        }
+                                        Err(error) => {
+                                            self.config_mgr.data.global.vault_lock_timeout_minutes = original_timeout;
+                                            self.status = format!("❌ 保存锁定设置失败：{error}");
+                                        }
+                                    }
+                                }
+                            });
                             if ui
                                 .button("备份数据")
                                 .on_hover_text("备份配置和密码数据到 backup 子目录和额外备份目录")
@@ -3120,6 +4317,21 @@ impl eframe::App for LauncherApp {
                                     Ok(msg) => self.status = format!("✅ {}", msg),
                                     Err(e) => self.status = format!("❌ 打开失败：{}", e),
                                 }
+                                ui.close_menu();
+                            }
+                            if ui.button("导出加密迁移包…").clicked() {
+                                self.export_path = rfd::FileDialog::new()
+                                    .add_filter("zysAITools 加密迁移包", &["zysa"])
+                                    .set_file_name("zysAITools-transfer.zysa")
+                                    .save_file();
+                                self.export_error.clear();
+                                ui.close_menu();
+                            }
+                            if ui.button("导入加密迁移包…").clicked() {
+                                self.import_path = rfd::FileDialog::new()
+                                    .add_filter("zysAITools 加密迁移包", &["zysa"])
+                                    .pick_file();
+                                self.import_error.clear();
                                 ui.close_menu();
                             }
                         });
@@ -3492,6 +4704,7 @@ impl eframe::App for LauncherApp {
 
         // 确认弹窗：无论当前在哪个 tab 都保持显示，直到确认或取消
         self.ui_codex_confirm(ctx);
+        self.ui_transfer_dialogs(ctx);
     }
 }
 
@@ -3609,19 +4822,11 @@ fn resolve_config_path() -> String {
     let app_dir = app_data_dir()
         .unwrap_or_else(|| exe_dir.clone());
     let app_cfg = app_dir.join("launcher_config.json");
-    let _ = std::fs::create_dir_all(&app_dir);
-
     if app_cfg.exists() {
         return app_cfg.to_string_lossy().into_owned();
     }
-
-    if local.exists() && std::fs::copy(&local, &app_cfg).is_ok() {
-        return app_cfg.to_string_lossy().into_owned();
-    }
-
-    let default_content = r#"{"global":{"last_directory":"","default_config":"","backup_directory":""},"tools":[],"configs":[],"env_hints":"ANTHROPIC_MODEL=Claude - 覆盖默认模型\nANTHROPIC_DEFAULT_OPUS_MODEL=Claude - 映射 Opus 到指定模型\nANTHROPIC_DEFAULT_SONNET_MODEL=Claude - 映射 Sonnet 到指定模型\nANTHROPIC_DEFAULT_HAIKU_MODEL=Claude - 映射 Haiku 到指定模型\nCLAUDE_AUTOCOMPACT_PCT_OVERRIDE=Claude - 上下文压缩触发百分比（0-100）"}"#;
-    let _ = std::fs::write(&app_cfg, default_content);
-    app_cfg.to_string_lossy().into_owned()
+        let selected = if local.exists() { local } else { app_cfg };
+        selected.to_string_lossy().into_owned()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -3645,14 +4850,7 @@ fn resolve_config_path() -> String {
         return app_cfg.to_string_lossy().into_owned();
     }
 
-    // 都不存在时，尝试在 exe 目录创建
-    if std::fs::write(&local, r#"{"global":{"last_directory":"","default_config":"","backup_directory":""},"tools":[],"configs":[],"env_hints":"ANTHROPIC_MODEL=Claude - 覆盖默认模型\nANTHROPIC_DEFAULT_OPUS_MODEL=Claude - 映射 Opus 到指定模型\nANTHROPIC_DEFAULT_SONNET_MODEL=Claude - 映射 Sonnet 到指定模型\nANTHROPIC_DEFAULT_HAIKU_MODEL=Claude - 映射 Haiku 到指定模型\nCLAUDE_AUTOCOMPACT_PCT_OVERRIDE=Claude - 上下文压缩触发百分比（0-100）"}"#).is_ok() {
-        return local.to_string_lossy().into_owned();
-    }
-
-    // exe 目录不可写时，降级到 AppData
-    let _ = std::fs::create_dir_all(&app_dir);
-    app_dir.join("launcher_config.json").to_string_lossy().into_owned()
+        local.to_string_lossy().into_owned()
 }
 
 #[cfg(target_os = "macos")]
@@ -3665,18 +4863,11 @@ fn resolve_keychain_path() -> String {
     let app_dir = app_data_dir()
         .unwrap_or_else(|| exe_dir.clone());
     let app_kc = app_dir.join("keychain.json");
-    let _ = std::fs::create_dir_all(&app_dir);
-
     if app_kc.exists() {
         return app_kc.to_string_lossy().into_owned();
     }
-
-    if local_kc.exists() && std::fs::copy(&local_kc, &app_kc).is_ok() {
-        return app_kc.to_string_lossy().into_owned();
-    }
-
-    let _ = std::fs::write(&app_kc, r#"{"entries":[]}"#);
-    app_kc.to_string_lossy().into_owned()
+        let selected = if local_kc.exists() { local_kc } else { app_kc };
+        selected.to_string_lossy().into_owned()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -3701,14 +4892,86 @@ fn resolve_keychain_path() -> String {
         return app_kc.to_string_lossy().into_owned();
     }
 
-    // 都不存在时，尝试在 exe 目录创建
-    if std::fs::write(&local_kc, r#"{"entries":[]}"#).is_ok() {
-        return local_kc.to_string_lossy().into_owned();
-    }
+        local_kc.to_string_lossy().into_owned()
+}
 
-    // exe 目录不可写时，降级到 AppData
-    let _ = std::fs::create_dir_all(&app_dir);
-    app_dir.join("keychain.json").to_string_lossy().into_owned()
+fn collect_sensitive_backup_paths(
+    backup_root: &std::path::Path,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut paths = Vec::new();
+    collect_legacy_sensitive_backups(backup_root, backup_root, &mut paths)?;
+    Ok(paths)
+}
+
+fn collect_sensitive_extra_backup_files(
+    backup_root: &std::path::Path,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let entries = std::fs::read_dir(backup_root)
+        .map_err(|error| format!("读取额外备份目录 {} 失败：{error}", backup_root.display()))?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("读取额外备份目录项失败：{error}"))?;
+        if !entry.file_type().map_err(|error| format!("读取备份属性失败：{error}"))?.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with("_launcher_config.json") || name.ends_with("_keychain.json") {
+            paths.push(entry.path());
+        }
+    }
+    Ok(paths)
+}
+
+fn collect_legacy_sensitive_backups(
+    backup_root: &std::path::Path,
+    current: &std::path::Path,
+    output: &mut Vec<std::path::PathBuf>,
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(current)
+        .map_err(|e| format!("读取备份目录 {} 失败：{e}", current.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("读取备份目录项失败：{e}"))?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|e| format!("读取备份属性失败：{e}"))?;
+        if file_type.is_dir() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("pre-encryption_") {
+                continue;
+            }
+            collect_legacy_sensitive_backups(backup_root, &path, output)?;
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(backup_root)
+            .map_err(|e| format!("解析备份路径失败：{e}"))?;
+        if relative.components().any(|component| {
+            component.as_os_str().to_string_lossy().starts_with("pre-encryption_")
+        }) {
+            continue;
+        }
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if file_name == "meta.json" || file_name.ends_with(".sha256") {
+            continue;
+        }
+        let in_model_snapshots = relative
+            .components()
+            .next()
+            .map(|component| component.as_os_str() == "codex_model")
+            .unwrap_or(false);
+        let legacy_app_backup = file_name.ends_with("_auth.json")
+            || file_name.ends_with("_launcher_config.json")
+            || file_name.ends_with("_keychain.json");
+        if in_model_snapshots || legacy_app_backup {
+            output.push(path);
+        }
+    }
+    Ok(())
 }
 
 /// 判断字段是否为敏感字段（密码、密钥等），用于默认遮盖显示
@@ -3903,7 +5166,7 @@ fn unregister_context_menu() -> Result<(), String> {
 
 // ── 数据备份 ────────────────────────────────────────────────────────────────
 /// 备份到指定目录
-fn backup_to_directory(backup_dir: &std::path::Path, config_path: &str, keychain_path: &str) -> Result<usize, String> {
+fn backup_to_directory(backup_dir: &std::path::Path, config_path: &str, keychain_path: &str) -> Result<(usize, Vec<String>), String> {
     use std::path::Path;
     std::fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
 
@@ -3921,7 +5184,18 @@ fn backup_to_directory(backup_dir: &std::path::Path, config_path: &str, keychain
         count += 1;
     }
 
-    Ok(count)
+    let suffixes: Vec<String> = [config_path, keychain_path]
+        .iter()
+        .filter_map(|path| Path::new(path).file_name())
+        .map(|name| format!("_{}", name.to_string_lossy()))
+        .collect();
+    let warnings = if count > 0 {
+        backup_retention::prune_timestamped_files(backup_dir, &suffixes)
+    } else {
+        Vec::new()
+    };
+
+    Ok((count, warnings))
 }
 
 fn backup_data_files(config_path: &str, keychain_path: &str, extra_backup_dir: Option<&str>) -> Result<String, String> {
@@ -3932,12 +5206,15 @@ fn backup_data_files(config_path: &str, keychain_path: &str, extra_backup_dir: O
     let backup_dir = data_dir.join("backup");
 
     // 备份到默认位置
-    let count1 = backup_to_directory(&backup_dir, config_path, keychain_path)?;
+    let (count1, mut warnings) = backup_to_directory(&backup_dir, config_path, keychain_path)?;
 
     // 备份到额外位置（如果配置了）
     let count2 = if let Some(extra_dir) = extra_backup_dir.filter(|s| !s.is_empty()) {
         match backup_to_directory(Path::new(extra_dir), config_path, keychain_path) {
-            Ok(c) => c,
+            Ok((count, extra_warnings)) => {
+                warnings.extend(extra_warnings);
+                count
+            },
             Err(e) => return Err(format!("额外备份目录失败：{}", e))
         }
     } else {
@@ -3948,7 +5225,45 @@ fn backup_data_files(config_path: &str, keychain_path: &str, extra_backup_dir: O
     if count2 > 0 {
         msg.push_str(&format!(" 和 {} 个文件到额外目录", count2));
     }
+    if !warnings.is_empty() {
+        msg.push_str(&format!("；有 {} 项旧备份未能清理", warnings.len()));
+    }
     Ok(msg)
+}
+
+fn enforce_backup_retention(config_path: &str, keychain_path: &str, extra_backup_dir: &str) -> Vec<String> {
+    use std::path::Path;
+
+    let config_source = Path::new(config_path);
+    let Some(data_dir) = config_source.parent() else {
+        return Vec::new();
+    };
+    let backup_dir = data_dir.join("backup");
+    let app_suffixes: Vec<String> = [config_path, keychain_path]
+        .iter()
+        .filter_map(|path| Path::new(path).file_name())
+        .map(|name| format!("_{}", name.to_string_lossy()))
+        .collect();
+    let mut warnings = backup_retention::prune_timestamped_files(&backup_dir, &app_suffixes);
+    warnings.extend(backup_retention::prune_timestamped_files(
+        &backup_dir,
+        &["_auth.json".into()],
+    ));
+    warnings.extend(backup_retention::prune_prefixed_directories(
+        &backup_dir,
+        "pre-encryption_",
+    ));
+    warnings.extend(codex_model::enforce_snapshot_retention(
+        &codex_model::snapshot_root(&backup_dir),
+    ));
+
+    if !extra_backup_dir.trim().is_empty() {
+        let extra_dir = Path::new(extra_backup_dir.trim());
+        if extra_dir != backup_dir {
+            warnings.extend(backup_retention::prune_timestamped_files(extra_dir, &app_suffixes));
+        }
+    }
+    warnings
 }
 
 /// 打开备份目录（支持打开两个位置）
@@ -4047,6 +5362,12 @@ pub(crate) fn local_timestamp() -> String {
     )
 }
 
+fn idle_lock_timeout(minutes: Option<u32>) -> Option<std::time::Duration> {
+    minutes.map(|value| {
+        std::time::Duration::from_secs(u64::from(value.clamp(1, 1440)) * 60)
+    })
+}
+
 /// 从 Unix epoch 天数计算 (年, 月, 日)
 fn days_to_ymd(mut days: u64) -> (u64, u64, u64) {
     let mut y = 1970;
@@ -4103,6 +5424,90 @@ mod ui_smoke_tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    #[test]
+    fn finds_sensitive_app_backups_without_collecting_metadata_or_migration_copies() {
+        let root = std::env::temp_dir().join(format!("zys-vault-backups-{}", uuid::Uuid::new_v4()));
+        let model = root.join("codex_model/20261213_120000");
+        let migration = root.join("pre-encryption_20261213_120000");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::create_dir_all(&migration).unwrap();
+        std::fs::write(model.join("config.toml"), "secret config").unwrap();
+        std::fs::write(model.join("config.toml.sha256"), "digest").unwrap();
+        std::fs::write(model.join("meta.json"), "metadata").unwrap();
+        std::fs::write(root.join("20261213_120000_auth.json"), "secret auth").unwrap();
+        std::fs::write(root.join("20261213_120000_launcher_config.json"), "secret app config").unwrap();
+        std::fs::write(migration.join("launcher_config.enc"), "encrypted recovery").unwrap();
+
+        let paths = collect_sensitive_backup_paths(&root).unwrap();
+        assert_eq!(paths.len(), 3);
+        assert!(paths.iter().any(|path| path.ends_with("config.toml")));
+        assert!(paths.iter().any(|path| path.file_name().unwrap().to_string_lossy().ends_with("_auth.json")));
+        assert!(!paths.iter().any(|path| path.ends_with("meta.json")));
+        assert!(!paths.iter().any(|path| path.starts_with(&migration)));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn app_backup_creation_keeps_latest_twenty_complete_sets() {
+        let root = std::env::temp_dir().join(format!("zys-app-backup-{}", uuid::Uuid::new_v4()));
+        let backup = root.join("backup");
+        std::fs::create_dir_all(&backup).unwrap();
+        let config = root.join("launcher_config.json");
+        let keychain = root.join("keychain.json");
+        std::fs::write(&config, b"current config").unwrap();
+        std::fs::write(&keychain, b"current keychain").unwrap();
+
+        for day in 1..=backup_retention::RETAIN_BACKUP_SETS + 2 {
+            let stamp = format!("202601{day:02}_120000");
+            std::fs::write(backup.join(format!("{stamp}_launcher_config.json")), b"old config")
+                .unwrap();
+            std::fs::write(backup.join(format!("{stamp}_keychain.json")), b"old keychain")
+                .unwrap();
+        }
+        std::fs::write(backup.join("notes.txt"), b"keep").unwrap();
+
+        let (count, warnings) = backup_to_directory(
+            &backup,
+            config.to_str().unwrap(),
+            keychain.to_str().unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(count, 2);
+        assert!(warnings.is_empty());
+        let config_backups: Vec<_> = std::fs::read_dir(&backup)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .ends_with("_launcher_config.json")
+            })
+            .collect();
+        let keychain_backups: Vec<_> = std::fs::read_dir(&backup)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .ends_with("_keychain.json")
+            })
+            .collect();
+        assert_eq!(config_backups.len(), backup_retention::RETAIN_BACKUP_SETS);
+        assert_eq!(keychain_backups.len(), backup_retention::RETAIN_BACKUP_SETS);
+        let newest_config = config_backups
+            .iter()
+            .max_by_key(|path| path.file_name().unwrap().to_os_string())
+            .unwrap();
+        assert_eq!(std::fs::read(newest_config).unwrap(), b"current config");
+        assert!(backup.join("notes.txt").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// 在不需要真实窗口的情况下渲染一遍「Codex 换模型」tab，
     /// 用来提前发现布局代码在运行时的 panic。
     #[test]
@@ -4127,6 +5532,18 @@ mod ui_smoke_tests {
         ] {
             assert!(!looks_like_url(bad), "不应识别为网址: {bad}");
         }
+    }
+
+    #[test]
+    fn idle_lock_timeout_respects_disabled_and_minute_boundaries() {
+        assert_eq!(idle_lock_timeout(None), None);
+        let one_minute = idle_lock_timeout(Some(1)).unwrap();
+        assert_eq!(one_minute, std::time::Duration::from_secs(60));
+        assert_eq!(idle_lock_timeout(Some(0)), Some(one_minute));
+        assert_eq!(
+            idle_lock_timeout(Some(u32::MAX)),
+            Some(std::time::Duration::from_secs(1440 * 60))
+        );
     }
 
     #[test]

@@ -1,6 +1,8 @@
 // 配置文件结构定义
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, BTreeMap};
+use zeroize::Zeroize;
+use crate::secure_store::{self, VaultKey};
 
 /// AICLI 只服务 Claude Code，启动命令与环境变量名固定
 pub const CLAUDE_COMMAND: &str = "claude";
@@ -36,12 +38,26 @@ pub struct Config {
     pub command_args: String,
 }
 
+impl Drop for Config {
+    fn drop(&mut self) {
+        self.base_url.zeroize();
+        self.key.zeroize();
+        self.proxy.zeroize();
+        self.command_args.zeroize();
+        for value in self.extra_env.values_mut() {
+            value.zeroize();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Global {
     pub last_directory: String,
     pub default_config: String,
     #[serde(default)]
     pub backup_directory: String,  // 额外的备份目录，为空则只备份到程序目录下的 backup/
+    #[serde(default = "default_vault_lock_timeout_minutes")]
+    pub vault_lock_timeout_minutes: Option<u32>, // None = 不自动锁定
     // ── Codex 换 Key（第三个 tab）────────────────────────────────────────
     #[serde(default)]
     pub codex_old_key: String,      // 界面上的「当前 key」：auth.json 里正在使用的 key
@@ -57,6 +73,20 @@ pub struct Global {
     pub codex_config_path: String,  // 为空 = %USERPROFILE%\.codex\config.toml
     #[serde(default, deserialize_with = "deserialize_key_history")]
     pub codex_key_history: Vec<CodexKeyEntry>, // Key 记录列表（最新在前），仅保存在本机配置里
+    #[serde(default)]
+    pub codex_deepseek_key: String, // 加密保存在本软件数据中，不写入模板文件
+}
+
+impl Drop for Global {
+    fn drop(&mut self) {
+        self.codex_old_key.zeroize();
+        self.codex_new_key.zeroize();
+        self.codex_deepseek_key.zeroize();
+    }
+}
+
+fn default_vault_lock_timeout_minutes() -> Option<u32> {
+    Some(15)
 }
 
 /// Key 记录条目：key + 来源/备注
@@ -65,6 +95,12 @@ pub struct CodexKeyEntry {
     pub key: String,
     #[serde(default)]
     pub source: String,
+}
+
+impl Drop for CodexKeyEntry {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
 }
 
 /// 兼容旧配置：Key 记录曾经是纯字符串数组
@@ -134,43 +170,30 @@ pub fn adopt_codex_current_key(old_key: &mut String, new_key: &mut String, curre
 /// 必须串行化，避免两份 write 交错写出半截 JSON。
 static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// 原子写：先写同目录临时文件，再 rename 覆盖。中途崩溃也不会留下半截 JSON。
-fn write_json_atomic(path: &str, content: &str) -> Result<(), String> {
-    let target = std::path::Path::new(path);
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建目录 {} 失败：{}", parent.display(), e))?;
-        }
-    }
-
-    let tmp = target.with_extension("json.tmp-aicode");
-    std::fs::write(&tmp, content)
-        .map_err(|e| format!("写入 {} 失败：{}", tmp.display(), e))?;
-    match std::fs::rename(&tmp, target) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(format!("写入 {} 失败：{}", path, e))
-        }
-    }
-}
-
 /// 后台线程用：把「当前 key / 替换为」直接写成指定值。
 /// 绝对赋值，重复执行结果一致，避免「换了 key 但界面状态没保存」。
-pub fn set_codex_key_slots(config_path: &str, old_key: &str, new_key: &str) -> Result<(), String> {
+pub fn set_codex_key_slots(
+    config_path: &str,
+    old_key: &str,
+    new_key: &str,
+    vault_key: &VaultKey,
+) -> Result<(), String> {
     let _guard = CONFIG_WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let text = std::fs::read_to_string(config_path)
-        .map_err(|e| format!("读取 {} 失败：{}", config_path, e))?;
-    let mut data: LauncherConfigData = serde_json::from_str(&text)
+    let bytes = secure_store::read_or_migrate(std::path::Path::new(config_path), vault_key)?
+        .ok_or_else(|| format!("配置文件不存在：{config_path}"))?;
+    let mut data: LauncherConfigData = serde_json::from_slice(&bytes)
         .map_err(|e| format!("解析 {} 失败：{}", config_path, e))?;
     data.global.codex_old_key = old_key.to_string();
     data.global.codex_new_key = new_key.to_string();
-    let content =
-        serde_json::to_string_pretty(&data).map_err(|e| format!("序列化失败：{}", e))?;
-    write_json_atomic(config_path, &content)
+    let result = (|| {
+        let content = zeroize::Zeroizing::new(
+            serde_json::to_vec_pretty(&data).map_err(|e| format!("序列化失败：{}", e))?,
+        );
+        secure_store::write_encrypted(std::path::Path::new(config_path), vault_key, &content)
+    })();
+    result
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,16 +209,18 @@ pub struct LauncherConfigData {
 pub struct ConfigManager {
     pub data: LauncherConfigData,
     pub config_path: String,
+    vault_key: Option<VaultKey>,
 }
 
 impl ConfigManager {
     pub fn new(config_path: String) -> Self {
-        let mut manager = Self {
+        Self {
             data: LauncherConfigData {
                 global: Global {
                     last_directory: String::new(),
                     default_config: String::new(),
                     backup_directory: String::new(),
+                    vault_lock_timeout_minutes: default_vault_lock_timeout_minutes(),
                     codex_old_key: String::new(),
                     codex_new_key: String::new(),
                     codex_auth_path: String::new(),
@@ -203,59 +228,91 @@ impl ConfigManager {
                     codex_app_id: String::new(),
                     codex_config_path: String::new(),
                     codex_key_history: Vec::new(),
+                    codex_deepseek_key: String::new(),
                 },
                 tools: vec![],
                 configs: vec![],
                 env_hints: default_env_hints(),
             },
             config_path,
-        };
-        manager.load();
-        manager
+            vault_key: None,
+        }
     }
 
-    pub fn load(&mut self) {
-        if std::path::Path::new(&self.config_path).exists() {
-            if let Ok(content) = std::fs::read_to_string(&self.config_path) {
-                if let Ok(data) = serde_json::from_str(&content) {
-                    self.data = data;
-                }
-            }
+    pub fn unlock(&mut self, vault_key: VaultKey) -> Result<(), String> {
+        let path = std::path::Path::new(&self.config_path);
+        let was_encrypted = secure_store::file_is_encrypted(path)?;
+        let bytes = secure_store::read_or_migrate(path, &vault_key)?;
+        if let Some(bytes) = bytes {
+            self.data = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("解析 {} 失败：{e}", self.config_path))?;
         }
-        self.prune_legacy_env_hints();
+        let pruned_legacy_hints = self.prune_legacy_env_hints();
+        self.vault_key = Some(vault_key);
+        if was_encrypted && !pruned_legacy_hints {
+            Ok(())
+        } else {
+            self.save()
+        }
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let content = serde_json::to_string_pretty(&self.data)
-            .map_err(|e| format!("序列化失败：{}", e))?;
+        let vault_key = self.vault_key.as_ref()
+            .ok_or_else(|| "加密库尚未解锁，不能保存配置".to_string())?;
+        let content = zeroize::Zeroizing::new(
+            serde_json::to_vec_pretty(&self.data).map_err(|e| format!("序列化失败：{}", e))?,
+        );
         let _guard = CONFIG_WRITE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        write_json_atomic(&self.config_path, &content)
+        secure_store::write_encrypted(
+            std::path::Path::new(&self.config_path),
+            vault_key,
+            content.as_slice(),
+        )
+    }
+
+    pub fn vault_key(&self) -> Result<VaultKey, String> {
+        self.vault_key
+            .clone()
+            .ok_or_else(|| "加密库尚未解锁".to_string())
     }
 
     // --- configs 操作 ---
-    pub fn add_config(&mut self, mut config: Config) {
+    pub fn add_config(&mut self, mut config: Config) -> Result<(), String> {
         if config.id.is_empty() {
             config.id = uuid::Uuid::new_v4().to_string()[..8].to_string();
         }
         self.data.configs.push(config);
-        let _ = self.save();
-    }
-
-    pub fn update_config(&mut self, config_id: &str, updated: Config) {
-        for (i, c) in self.data.configs.iter_mut().enumerate() {
-            if c.id == config_id {
-                self.data.configs[i] = updated;
-                let _ = self.save();
-                return;
-            }
+        if let Err(error) = self.save() {
+            self.data.configs.pop();
+            return Err(error);
         }
+        Ok(())
     }
 
-    pub fn delete_config(&mut self, config_id: &str) {
-        self.data.configs.retain(|c| c.id != config_id);
-        let _ = self.save();
+    pub fn update_config(&mut self, config_id: &str, updated: Config) -> Result<(), String> {
+        let Some(index) = self.data.configs.iter().position(|config| config.id == config_id) else {
+            return Err(format!("找不到配置：{config_id}"));
+        };
+        let previous = std::mem::replace(&mut self.data.configs[index], updated);
+        if let Err(error) = self.save() {
+            self.data.configs[index] = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn delete_config(&mut self, config_id: &str) -> Result<(), String> {
+        let Some(index) = self.data.configs.iter().position(|config| config.id == config_id) else {
+            return Err(format!("找不到配置：{config_id}"));
+        };
+        let removed = self.data.configs.remove(index);
+        if let Err(error) = self.save() {
+            self.data.configs.insert(index, removed);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn move_config_up(&mut self, id: &str) {
@@ -277,10 +334,10 @@ impl ConfigManager {
     }
 
     /// 旧版本的常用环境变量提示里含非 Claude CLI 的条目，这里清理掉
-    fn prune_legacy_env_hints(&mut self) {
+    fn prune_legacy_env_hints(&mut self) -> bool {
         let hints = &self.data.env_hints;
         if !hints.contains("OPENAI_MODEL") && !hints.contains("GEMINI_MODEL") {
-            return;
+            return false;
         }
         let cleaned = hints
             .lines()
@@ -288,7 +345,7 @@ impl ConfigManager {
             .collect::<Vec<_>>()
             .join("\n");
         self.data.env_hints = cleaned;
-        let _ = self.save();
+        true
     }
 
     pub fn find_config(&self, config_id: &str) -> Option<&Config> {
@@ -357,6 +414,7 @@ mod tests {
         assert_eq!(data.global.codex_key_history[0].key, "sk-a");
         assert_eq!(data.global.codex_key_history[0].source, "");
         assert_eq!(data.global.codex_key_history[1].key, "sk-b");
+        assert_eq!(data.global.vault_lock_timeout_minutes, Some(15));
     }
 
     #[test]
@@ -427,14 +485,48 @@ mod tests {
         )
         .unwrap();
 
-        let path_str = path.to_string_lossy().to_string();
-        set_codex_key_slots(&path_str, "sk-new", "sk-old").unwrap();
-        set_codex_key_slots(&path_str, "sk-new", "sk-old").unwrap();
+        let key = VaultKey::create(
+            "a sufficiently long passphrase",
+            &dir.join(".zysaitools.vault"),
+        )
+        .unwrap();
 
-        let data: LauncherConfigData =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let path_str = path.to_string_lossy().to_string();
+        set_codex_key_slots(&path_str, "sk-new", "sk-old", &key).unwrap();
+        set_codex_key_slots(&path_str, "sk-new", "sk-old", &key).unwrap();
+
+        let encrypted = std::fs::read(&path).unwrap();
+        assert!(secure_store::is_encrypted(&encrypted));
+        let plaintext = key.decrypt(&encrypted).unwrap();
+        let data: LauncherConfigData = serde_json::from_slice(&plaintext).unwrap();
         assert_eq!(data.global.codex_old_key, "sk-new");
         assert_eq!(data.global.codex_new_key, "sk-old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_config_to_encrypted_storage() {
+        let dir = std::env::temp_dir().join(format!("config-migrate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher_config.json");
+        std::fs::write(
+            &path,
+            r#"{"global":{"last_directory":"","default_config":"","codex_new_key":"sk-private"},"tools":[],"configs":[]}"#,
+        )
+        .unwrap();
+        let key = VaultKey::create("a sufficiently long passphrase", &dir.join("vault.key"))
+            .unwrap();
+        let mut manager = ConfigManager::new(path.to_string_lossy().into_owned());
+        manager.unlock(key.clone()).unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(secure_store::is_encrypted(&bytes));
+        assert!(!String::from_utf8_lossy(&bytes).contains("sk-private"));
+        let data: LauncherConfigData = serde_json::from_slice(&key.decrypt(&bytes).unwrap()).unwrap();
+        assert_eq!(data.global.codex_new_key, "sk-private");
+        let mut reopened = ConfigManager::new(path.to_string_lossy().into_owned());
+        reopened.unlock(key.clone()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

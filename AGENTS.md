@@ -57,7 +57,7 @@ cp target/release/zysAITools.exe exe/zysAITools.exe
 | `ui_theme.rs` | 设计令牌（字号/间距/颜色）、全局样式与通用组件 |
 | `config.rs` | 数据结构 (`Tool`, `Config`, `Global`, `LauncherConfigData`) + `ConfigManager` CRUD |
 | `launcher.rs` | 启动机制：Windows 写 `.ps1` 并用 `wt` 开 PowerShell 窗口；macOS 写 `.command` 并 `open -a Terminal` |
-| `keychain.rs` | 密码助手：明文 `keychain.json` 的 CRUD 与搜索 |
+| `keychain.rs` | 密码助手：加密 `keychain.json` 的 CRUD 与搜索 |
 | `codex.rs` | Codex 换 Key：关闭/拉起 ChatGPT 桌面版、读写 `~/.codex/auth.json` |
 | `codex_model.rs` | Codex 换模型：合并写入 `~/.codex/config.toml`、备份/回滚/还原、同步桌面版模型选择 |
 | `codex_threads.rs` | 旧会话迁移：读写 `~/.codex/state_5.sqlite` 的 `threads` 表 |
@@ -82,6 +82,7 @@ Structure:
 
 - **Single instance**: 使用 Win32 命名 Mutex (`Global\zysAITools-single-instance`) 确保只运行一个实例，重复启动时激活已有窗口。
 - **System tray**: 关闭按钮隐藏窗口到托盘（`ShowWindow(SW_HIDE)`），而非退出程序。托盘左键单击或右键菜单中的“显示界面”可恢复窗口，右键菜单也提供功能页快捷入口和退出；使用 `tray_icon::set_event_handler` 回调，因为窗口隐藏后 egui 的 `update()` 不再被调用，轮询模式无法工作。
+- **Encrypted app data**: `launcher_config.json`、`keychain.json` 与应用生成的 Codex 备份使用 Argon2id + XChaCha20-Poly1305；Codex 自己使用的 `.codex` 原文件保持原格式。迁移与备份边界见 [`docs/encrypted-storage.md`](docs/encrypted-storage.md)。
 - **Launch mechanism**: Windows 写 `.ps1`（`$env:` 赋值 + 命令）到 `%TEMP%`，用 `wt -d <dir> powershell -NoExit -File` 在新终端执行；macOS 写 `.command`（`export` + `exec zsh -i`）并 `open -a Terminal`。
 - **AICLI 只服务 Claude Code**: 启动命令固定为 `claude`，环境变量固定为 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` 或 `ANTHROPIC_API_KEY` / `HTTPS_PROXY`，`extra_env` 最后覆盖。配置里的 `tool` 字段不再影响启动结果。
 - **Window icon**: 窗口/任务栏用多尺寸 `assets/app.ico`（16–256，`image` 解码取最大的 256）；Windows 托盘用 `assets/app-tray.ico`（16–32），避免把 256 缩到 16px 发虚。两者均由 `python3 tools/gen_icon.py <ico> [tray]` 生成。

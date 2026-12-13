@@ -1,8 +1,11 @@
 // Codex（ChatGPT 桌面版）换 Key：关闭进程 → 修改 ~/.codex/auth.json → 重新拉起
 use serde_json::Value;
+use crate::secure_store::{self, VaultKey};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
+use std::ops::{Deref, DerefMut};
 
 pub const DEFAULT_PROCESS_NAME: &str = "ChatGPT.exe";
 pub const DEFAULT_APP_ID: &str = "OpenAI.Codex_2p2nqsd0c76g0!App";
@@ -34,6 +37,7 @@ pub struct Request {
     pub backup_dir: PathBuf,
     pub old_key: String,
     pub new_key: String,
+    pub vault_key: VaultKey,
 }
 
 pub(crate) struct Logger<'a> {
@@ -113,6 +117,7 @@ fn find_key_in_json(value: &Value) -> Option<String> {
 fn replace_all_matches(value: &mut Value, old_key: &str, new_key: &str) -> usize {
     match value {
         Value::String(s) if s == old_key => {
+            s.zeroize();
             *s = new_key.to_string();
             1
         }
@@ -133,9 +138,12 @@ fn set_key_field(value: &mut Value, new_key: &str) -> bool {
     match value {
         Value::Object(map) => {
             for (k, v) in map.iter_mut() {
-                if is_api_key_field(k) && v.is_string() {
-                    *v = Value::String(new_key.to_string());
-                    return true;
+                if is_api_key_field(k) {
+                    if let Value::String(existing) = v {
+                        existing.zeroize();
+                        *existing = new_key.to_string();
+                        return true;
+                    }
                 }
             }
             map.values_mut().any(|v| set_key_field(v, new_key))
@@ -145,30 +153,109 @@ fn set_key_field(value: &mut Value, new_key: &str) -> bool {
     }
 }
 
-fn read_auth_json(path: &Path) -> Result<Value, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("读取 {} 失败：{}", path.display(), e))?;
+struct SensitiveJson(Value);
+
+impl Deref for SensitiveJson {
+    type Target = Value;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for SensitiveJson {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for SensitiveJson {
+    fn drop(&mut self) {
+        zeroize_json_value(&mut self.0);
+    }
+}
+
+fn zeroize_json_value(value: &mut Value) {
+    match value {
+        Value::String(text) => text.zeroize(),
+        Value::Array(values) => {
+            for value in values {
+                zeroize_json_value(value);
+            }
+        }
+        Value::Object(values) => {
+            for (mut name, mut value) in std::mem::take(values) {
+                name.zeroize();
+                zeroize_json_value(&mut value);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn read_auth_json(path: &Path) -> Result<SensitiveJson, String> {
+    let text = Zeroizing::new(
+        std::fs::read_to_string(path)
+            .map_err(|e| format!("读取 {} 失败：{}", path.display(), e))?,
+    );
     serde_json::from_str(&text)
+        .map(SensitiveJson)
         .map_err(|e| format!("解析 {} 失败：{}", path.display(), e))
 }
 
-pub fn read_current_key(configured: &str) -> Result<String, String> {
+pub fn read_current_key(configured: &str) -> Result<Zeroizing<String>, String> {
     let path = resolve_auth_path(configured);
     if !path.exists() {
         return Err(format!("未找到 {}", path.display()));
     }
     let root = read_auth_json(&path)?;
     find_key_in_json(&root)
+        .map(Zeroizing::new)
         .ok_or_else(|| format!("{} 中没有找到 OPENAI_API_KEY", path.display()))
 }
 
-fn backup_auth(path: &Path, backup_dir: &Path) -> Result<PathBuf, String> {
+fn backup_auth(path: &Path, backup_dir: &Path, vault_key: &VaultKey) -> Result<PathBuf, String> {
     std::fs::create_dir_all(backup_dir)
         .map_err(|e| format!("创建备份目录 {} 失败：{}", backup_dir.display(), e))?;
     let dest = backup_dir.join(format!("{}_auth.json", crate::local_timestamp()));
-    std::fs::copy(path, &dest)
-        .map_err(|e| format!("备份 {} 失败：{}", path.display(), e))?;
+    let bytes = Zeroizing::new(
+        std::fs::read(path)
+            .map_err(|e| format!("读取 {} 失败：{}", path.display(), e))?,
+    );
+    secure_store::write_encrypted(&dest, vault_key, &bytes)
+        .map_err(|e| format!("加密备份 {} 失败：{}", path.display(), e))?;
+    let warnings = prune_auth_backups(backup_dir);
+    if !warnings.is_empty() {
+        return Err(format!("已创建备份 {}，但旧备份清理失败：{}", dest.display(), warnings.join("；")));
+    }
     Ok(dest)
+}
+
+pub(crate) fn prune_auth_backups(backup_dir: &Path) -> Vec<String> {
+    crate::backup_retention::prune_timestamped_files(backup_dir, &["_auth.json".into()])
+}
+
+fn read_auth_backup(path: &Path, vault_key: &VaultKey) -> Result<Zeroizing<Vec<u8>>, String> {
+    let bytes = Zeroizing::new(
+        std::fs::read(path)
+            .map_err(|e| format!("读取备份 {} 失败：{}", path.display(), e))?,
+    );
+    if secure_store::is_encrypted(&bytes) {
+        vault_key.decrypt(&bytes)
+    } else {
+        Ok(bytes)
+    }
+}
+
+fn read_auth_backup_key(path: &Path, vault_key: &VaultKey) -> Result<Zeroizing<String>, String> {
+    let bytes = read_auth_backup(path, vault_key)?;
+    let root = SensitiveJson(
+        serde_json::from_slice(&bytes)
+            .map_err(|error| format!("备份 {} 不是有效 JSON：{}", path.display(), error))?,
+    );
+    let key = find_key_in_json(&root.0)
+        .ok_or_else(|| format!("备份 {} 里没有 OPENAI_API_KEY", path.display()))?;
+    Ok(Zeroizing::new(key))
 }
 
 fn write_auth_bytes(path: &Path, content: &[u8]) -> Result<(), String> {
@@ -180,18 +267,20 @@ fn write_auth_bytes(path: &Path, content: &[u8]) -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(_) => {
             // 个别文件系统不允许覆盖式重命名，退回直接写入
-            std::fs::write(path, content)
-                .map_err(|e| format!("写入 {} 失败：{}", path.display(), e))?;
+            let result = std::fs::write(path, content)
+                .map_err(|e| format!("写入 {} 失败：{}", path.display(), e));
             let _ = std::fs::remove_file(&tmp);
-            Ok(())
+            result
         }
     }
 }
 
 fn write_auth_json(path: &Path, value: &Value) -> Result<(), String> {
-    let content = serde_json::to_string_pretty(value)
-        .map_err(|e| format!("序列化 auth.json 失败：{}", e))?;
-    write_auth_bytes(path, content.as_bytes())
+    let content = Zeroizing::new(
+        serde_json::to_vec_pretty(value)
+            .map_err(|e| format!("序列化 auth.json 失败：{}", e))?,
+    );
+    write_auth_bytes(path, &content)
 }
 
 /// 停机前预检：文件可解析、有 key 字段、与「当前 key」一致、可写，备份目录可用。
@@ -213,9 +302,11 @@ fn preflight(
     logger: &mut Logger,
 ) -> Result<(), String> {
     let root = read_auth_json(path)?;
-    let current = find_key_in_json(&root)
-        .ok_or_else(|| format!("{} 中没有找到 OPENAI_API_KEY", path.display()))?;
-    if current != expected_key {
+    let current = Zeroizing::new(
+        find_key_in_json(&root)
+            .ok_or_else(|| format!("{} 中没有找到 OPENAI_API_KEY", path.display()))?,
+    );
+    if current.as_str() != expected_key {
         return Err(format!(
             "auth.json 当前 key（{}）与「当前 key」不一致，请先点「读取」再换",
             mask_key(&current)
@@ -244,17 +335,20 @@ fn apply_key_change(
     backup_dir: &Path,
     old_key: &str,
     new_key: &str,
+    vault_key: &VaultKey,
     logger: &mut Logger,
 ) -> Result<(), String> {
     let mut root = read_auth_json(path)?;
-    let current = find_key_in_json(&root)
-        .ok_or_else(|| "auth.json 中没有找到 OPENAI_API_KEY".to_string())?;
+    let current = Zeroizing::new(
+        find_key_in_json(&root)
+            .ok_or_else(|| "auth.json 中没有找到 OPENAI_API_KEY".to_string())?,
+    );
 
-    if current == new_key {
+    if current.as_str() == new_key {
         logger.step("auth.json 已经是「替换为」的 key，跳过写入");
         return Ok(());
     }
-    if current != old_key {
+    if current.as_str() != old_key {
         // 预检后文件又被改动：宁可不写，也不覆盖一个未知的 key
         return Err(format!(
             "auth.json 当前 key（{}）与「当前 key」不一致，已中止（未写入）",
@@ -262,9 +356,9 @@ fn apply_key_change(
         ));
     }
 
-    let backup = backup_auth(path, backup_dir)?;
+    let backup = backup_auth(path, backup_dir, vault_key)?;
     logger.step(format!("已备份原文件 → {}", backup.display()));
-    let original = std::fs::read(path).ok();
+    let original = std::fs::read(path).ok().map(Zeroizing::new);
 
     let result = (|| -> Result<(), String> {
         let replaced = replace_all_matches(&mut root, old_key, new_key);
@@ -281,26 +375,24 @@ fn apply_key_change(
         write_auth_json(path, &root)?;
         let path_str = path.to_string_lossy().to_string();
         let written = read_current_key(&path_str)?;
-        if written != new_key {
+        if written.as_str() != new_key {
             return Err("写入后回读校验失败：文件中的 key 与「替换为」的 key 不一致".to_string());
         }
         Ok(())
     })();
 
     if let Err(e) = result {
-        let changed_on_disk = match (&original, std::fs::read(path).ok()) {
-            (Some(orig), Some(current)) => current != *orig,
+        let current = std::fs::read(path).ok().map(Zeroizing::new);
+        let changed_on_disk = match (&original, &current) {
+            (Some(orig), Some(current)) => current.as_slice() != orig.as_slice(),
             (Some(_), None) => true,
             _ => false,
         };
         if changed_on_disk {
-            match std::fs::copy(&backup, path) {
-                Ok(_) => logger.step(format!("↩ 写入失败，已从备份回滚：{}", backup.display())),
-                Err(e2) => logger.step(format!(
-                    "⚠ 回滚失败（{}），原文件仍保存在 {}",
-                    e2,
-                    backup.display()
-                )),
+            match original.as_deref().map(|bytes| write_auth_bytes(path, bytes)) {
+                Some(Ok(())) => logger.step(format!("↩ 写入失败，已从内存原文回滚（加密备份：{}）", backup.display())),
+                Some(Err(e2)) => logger.step(format!("⚠ 回滚失败（{}），原文件的加密备份位于 {}", e2, backup.display())),
+                None => logger.step(format!("⚠ 无法读取回滚原文，原文件的加密备份位于 {}", backup.display())),
             }
         }
         return Err(e);
@@ -338,22 +430,27 @@ fn restore_from_backup(
     backup: &Path,
     target: &Path,
     backup_dir: &Path,
+    vault_key: &VaultKey,
     logger: &mut Logger,
 ) -> Result<(), String> {
-    let root = read_auth_json(backup)?;
-    let key = find_key_in_json(&root)
-        .ok_or_else(|| format!("备份 {} 里没有 OPENAI_API_KEY", backup.display()))?;
-    let bytes = std::fs::read(backup)
-        .map_err(|e| format!("读取备份 {} 失败：{}", backup.display(), e))?;
+    let bytes = read_auth_backup(backup, vault_key)?;
+    let root = SensitiveJson(
+        serde_json::from_slice(&bytes)
+            .map_err(|e| format!("备份 {} 不是有效 JSON：{}", backup.display(), e))?,
+    );
+    let key = Zeroizing::new(
+        find_key_in_json(&root.0)
+            .ok_or_else(|| format!("备份 {} 里没有 OPENAI_API_KEY", backup.display()))?,
+    );
 
     if target.exists() {
-        let saved = backup_auth(target, backup_dir)?;
+        let saved = backup_auth(target, backup_dir, vault_key)?;
         logger.step(format!("已备份当前 auth.json → {}", saved.display()));
     }
 
     write_auth_bytes(target, &bytes)?;
-    let written = read_current_key(&target.to_string_lossy())?;
-    if written != key {
+    let written = Zeroizing::new(read_current_key(&target.to_string_lossy())?);
+    if written.as_str() != key.as_str() {
         return Err("恢复后回读校验失败：文件中的 key 与备份不一致".to_string());
     }
     logger.step(format!("✅ 已恢复备份，当前 key：{}", mask_key(&key)));
@@ -879,7 +976,14 @@ pub fn run_switch(req: &Request, progress: &mut dyn FnMut(String)) -> Outcome {
     }
 
     // 2) 备份 + 替换 key
-    if let Err(e) = apply_key_change(&path, &req.backup_dir, &old_key, &new_key, &mut logger) {
+    if let Err(e) = apply_key_change(
+        &path,
+        &req.backup_dir,
+        &old_key,
+        &new_key,
+        &req.vault_key,
+        &mut logger,
+    ) {
         logger.step(format!("❌ {}", e));
         logger.step("正在重新拉起 ChatGPT（本次未改动 key）…");
         let launch_ok = match start_app(&app, &image, &mut logger) {
@@ -971,6 +1075,7 @@ pub struct RestoreRequest {
     pub app_id: String,
     pub backup_dir: PathBuf,
     pub backup_file: PathBuf,
+    pub vault_key: VaultKey,
 }
 
 /// 恢复备份：校验备份 → 关闭 ChatGPT → 备份当前文件 → 覆盖 → 回读校验 → 重新拉起
@@ -1017,9 +1122,9 @@ pub fn run_restore(req: &RestoreRequest, progress: &mut dyn FnMut(String)) -> Ou
     }
 
     // 先确认备份本身可用、备份目录可写，再动进程
-    match read_auth_json(&req.backup_file).ok().and_then(|root| find_key_in_json(&root)) {
-        Some(key) => logger.step(format!("备份中的 key：{}", mask_key(&key))),
-        None => {
+    match read_auth_backup_key(&req.backup_file, &req.vault_key) {
+        Ok(key) => logger.step(format!("备份中的 key：{}", mask_key(&key))),
+        Err(_) => {
             logger.step("❌ 备份无法解析，或其中没有 OPENAI_API_KEY");
             done!(false, false);
         }
@@ -1041,7 +1146,13 @@ pub fn run_restore(req: &RestoreRequest, progress: &mut dyn FnMut(String)) -> Ou
         done!(false, false);
     }
 
-    if let Err(e) = restore_from_backup(&req.backup_file, &path, &req.backup_dir, &mut logger) {
+    if let Err(e) = restore_from_backup(
+        &req.backup_file,
+        &path,
+        &req.backup_dir,
+        &req.vault_key,
+        &mut logger,
+    ) {
         logger.step(format!("❌ {}", e));
         logger.step("正在重新拉起 ChatGPT…");
         let launch_ok = match start_app(&app, &image, &mut logger) {
@@ -1181,13 +1292,13 @@ mod tests {
         let path = dir.join("auth.json");
         std::fs::write(&path, "{\n  \"OPENAI_API_KEY\": \"sk-old\"\n}").unwrap();
 
-        assert_eq!(read_current_key(path.to_str().unwrap()).unwrap(), "sk-old");
+        assert_eq!(read_current_key(path.to_str().unwrap()).unwrap().as_str(), "sk-old");
 
         let mut root = read_auth_json(&path).unwrap();
         replace_all_matches(&mut root, "sk-old", "sk-new");
         write_auth_json(&path, &root).unwrap();
 
-        assert_eq!(read_current_key(path.to_str().unwrap()).unwrap(), "sk-new");
+        assert_eq!(read_current_key(path.to_str().unwrap()).unwrap().as_str(), "sk-new");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1279,14 +1390,65 @@ mod tests {
         {
             let mut sink = |m: String| lines.push(m);
             let mut logger = Logger::new(&mut sink);
-            restore_from_backup(&backup, &target, &backup_dir, &mut logger).unwrap();
+            let vault_key = VaultKey::create(
+                "a sufficiently long passphrase",
+                &dir.join(".vault"),
+            )
+            .unwrap();
+            restore_from_backup(&backup, &target, &backup_dir, &vault_key, &mut logger).unwrap();
         }
 
-        assert_eq!(read_current_key(target.to_str().unwrap()).unwrap(), "sk-old");
+        assert_eq!(read_current_key(target.to_str().unwrap()).unwrap().as_str(), "sk-old");
         // 覆盖前应先把当前文件另存一份
         let items = list_backups(&backup_dir);
         assert_eq!(items.len(), 2);
         assert!(items.contains(&backup));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_backups_are_encrypted_and_legacy_backups_still_restore() {
+        let dir = temp_dir();
+        let target = dir.join("auth.json");
+        let backup_dir = dir.join("backup");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        std::fs::write(&target, r#"{"OPENAI_API_KEY":"sk-private"}"#).unwrap();
+        let key = VaultKey::create("a sufficiently long passphrase", &dir.join(".vault"))
+            .unwrap();
+
+        let encrypted_backup = backup_auth(&target, &backup_dir, &key).unwrap();
+        let ciphertext = std::fs::read(&encrypted_backup).unwrap();
+        assert!(secure_store::is_encrypted(&ciphertext));
+        assert!(!String::from_utf8_lossy(&ciphertext).contains("sk-private"));
+        assert_eq!(
+            read_auth_backup(&encrypted_backup, &key).unwrap().as_slice(),
+            std::fs::read(&target).unwrap().as_slice()
+        );
+
+        let legacy = backup_dir.join("20260101_000000_auth.json");
+        std::fs::write(&legacy, r#"{"OPENAI_API_KEY":"sk-legacy"}"#).unwrap();
+        let mut log = Vec::new();
+        restore_from_backup(&legacy, &target, &backup_dir, &key, &mut Logger::new(&mut |line| log.push(line))).unwrap();
+        assert_eq!(read_current_key(target.to_str().unwrap()).unwrap().as_str(), "sk-legacy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_backup_retention_keeps_latest_twenty() {
+        let dir = temp_dir();
+        let backup_dir = dir.join("backup");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        for day in 1..=crate::backup_retention::RETAIN_BACKUP_SETS + 2 {
+            let stamp = format!("202601{day:02}_120000");
+            std::fs::write(backup_dir.join(format!("{stamp}_auth.json")), b"backup").unwrap();
+        }
+        std::fs::write(backup_dir.join("notes.txt"), b"keep").unwrap();
+
+        let warnings = prune_auth_backups(&backup_dir);
+
+        assert!(warnings.is_empty());
+        assert_eq!(list_backups(&backup_dir).len(), crate::backup_retention::RETAIN_BACKUP_SETS);
+        assert!(backup_dir.join("notes.txt").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1326,13 +1488,18 @@ mod tests {
             backup_dir: dir.join("backup"),
             old_key: "sk-old".to_string(),
             new_key: "sk-new".to_string(),
+            vault_key: VaultKey::create(
+                "a sufficiently long passphrase",
+                &dir.join(".vault"),
+            )
+            .unwrap(),
         };
 
         let mut lines = Vec::new();
         let outcome = run_switch(&req, &mut |m| lines.push(m));
         assert!(outcome.success, "执行失败：{:?}", outcome.log);
         assert!(outcome.launch_ok, "未能拉起假进程：{:?}", outcome.log);
-        assert_eq!(read_current_key(&req.auth_path).unwrap(), "sk-new");
+        assert_eq!(read_current_key(&req.auth_path).unwrap().as_str(), "sk-new");
         assert!(process_running("FakeChatGPT.exe"));
 
         // 仅重启：不换 key，auth.json 保持 sk-new
@@ -1341,7 +1508,7 @@ mod tests {
             run_restart("FakeChatGPT.exe", &req.app_id, &mut |m| restart_log.push(m));
         assert!(restarted.success, "仅重启失败：{:?}", restarted.log);
         assert!(!restarted.key_changed);
-        assert_eq!(read_current_key(&req.auth_path).unwrap(), "sk-new");
+        assert_eq!(read_current_key(&req.auth_path).unwrap().as_str(), "sk-new");
 
         let _ = dummy.wait();
         let _ = Command::new("taskkill")
