@@ -7,7 +7,7 @@
 
 - **多配置管理**：为 Claude Code 配置多个 profile，支持不同的 API 端点、密钥和代理设置
 - **一键启动**：在新终端窗口中启动 Claude Code，自动注入 `ANTHROPIC_*` 环境变量
-- **系统托盘**：左键单击恢复主界面，右键菜单提供显示界面、功能页快捷入口和退出
+- **系统托盘/菜单栏**：Windows 托盘和 macOS 菜单栏图标均可恢复主界面、直达功能页或退出；macOS 点窗口关闭按钮会隐藏到菜单栏
 - **右键菜单**：在 Windows 文件浏览器中右键快速启动
 - **数据备份**：一键备份配置和密码数据，支持打开备份目录；本机自动备份按类别保留最近 20 组并清理旧备份
 - **加密存储与迁移**：本地数据使用主密码加密保存，可导出加密迁移包并在其他机器导入
@@ -30,7 +30,7 @@
 - **语言**：Pure Rust
 - **GUI**：eframe / egui 0.29（glow 后端）
 - **配置与存储**：serde / `serde_json` / `toml_edit`；`rusqlite`（读写 Codex 的 `state_5.sqlite`）
-- **系统托盘**：tray-icon 0.19（仅 Windows 接入）
+- **系统托盘/菜单栏**：tray-icon 0.19（Windows 托盘、macOS 菜单栏）
 - **Windows 集成**：Win32 FFI（`FindWindowW` / `ShellExecuteW` / 进程快照）、`winreg`
 
 ## 开发
@@ -80,6 +80,6 @@ chmod +x scripts/build-macos-app.sh
 
 - **Windows**：完全支持，包含右键菜单注册、托盘隐藏与恢复、Codex 换 Key / 换模型
 - **macOS**：可编译、可运行的兼容版本，支持配置管理、密码助手、在 `Terminal.app` 中启动 CLI。
-  **没有系统托盘**（关窗即退出），也**没有 Finder 右键**；Codex 换 Key / 换模型 / 还原会提示
+  关闭窗口会隐藏到菜单栏图标，菜单可恢复窗口或退出；没有 Finder 右键，Codex 换 Key / 换模型 / 还原会提示
   「仅支持 Windows」。详见 [docs/macos-compat.md](docs/macos-compat.md)
 - **Linux**：基础兼容，非主要支持平台

@@ -3,7 +3,8 @@
 本文记录「这个程序能不能在 macOS 上跑」的实测结论：编译层面做到了什么程度、哪些功能缺失、
 打包要注意什么，以及在真机上怎么复验。
 
-评估时间：2026-12-12，针对当前 `master`（`b55a8a4` 之后的本地改动）。
+评估时间：2026-12-13；本次更新加入菜单栏常驻实现，已在 macOS 上通过 `cargo check` 和单元测试，
+但菜单栏图标与窗口恢复流程仍需运行应用后人工验收。
 
 ---
 
@@ -12,14 +13,14 @@
 | 层面 | 结论 |
 |---|---|
 | 编译 | ✅ 可以通过 `cargo check --target aarch64-apple-darwin`（修掉 3 个 E0425 之后） |
-| 链接 / 运行 | ❓ 未验证 —— 本次没有 macOS 机器，只做了目标平台类型检查 |
+| 链接 / 运行 | ✅ release `.app` 可在 macOS 构建并安装；本次菜单栏交互尚未人工验收 |
 | 配置管理 / 密码助手 / 备份 | ✅ 纯 `std::fs` + serde，路径走 `dirs::config_dir()`，逻辑与 Windows 一致 |
 | 启动 Claude Code | ✅ 走 `.command` + `open -a Terminal`，逻辑完整 |
-| 系统托盘 | ❌ 整块是 `#[cfg(windows)]`，macOS 上关窗=退出，没有托盘/菜单栏图标 |
+| 系统托盘 | ✅ `tray-icon` 创建 macOS 菜单栏状态图标；关闭窗口隐藏，菜单可恢复、切页或退出 |
 | Codex 换 Key / 换模型 / 还原 | ❌ 进程控制是 Win32 + `tasklist`/`taskkill`/PowerShell，非 Windows 直接中止并提示「仅支持 Windows」 |
 | Finder 右键 | ❌ 已移除（原 Automator Services 实现整段删除，见 §3.4） |
 
-一句话：**能用一半**——配置、密码、启动 CLI 可用；托盘、Codex 两条功能和 Finder 右键在 macOS 上都没有。
+一句话：配置、密码、启动 CLI 与菜单栏常驻可用；Codex 两条功能和 Finder 右键在 macOS 上仍不可用。
 
 ---
 
@@ -90,14 +91,13 @@ warning: `aicode-bat-gui` (bin "aicode-bat-gui") generated 13 warnings
 
 ## 3. 仍然缺失 / 需要在真机上确认的
 
-### 3.1 系统托盘（缺失）
+### 3.1 系统托盘 / 菜单栏
 
-`main.rs` 里整块托盘逻辑在 `#[cfg(windows)] if self.hwnd == 0 { ... }` 内，macOS 上：
+`tray-icon` 0.19 在 macOS 上创建状态栏图标与功能菜单。应用在主线程首次更新时建立图标；
+菜单提供显示主窗口、密码助手、Codex 换 Key、Codex 换模型与退出。点击窗口关闭按钮会拦截关闭并隐藏窗口，
+应用继续运行；菜单项通过 egui viewport 命令恢复窗口。退出菜单项先释放状态图标，再正常关闭应用。
 
-- 没有菜单栏图标，没有「密码助手 / Codex 换 Key / Codex 换模型 / 退出」菜单；
-- 关窗拦截同样是 `#[cfg(windows)]`，所以点红叉 = 直接退出（Windows 上是隐藏到托盘）；
-- `tray_icon`、`hwnd`、`tray_quit`、`tray_switch_tab` 四个字段本身就是 `#[cfg(windows)]`，
-  想加 macOS 托盘要连字段和事件循环一起改（`tray-icon` 0.19 支持 macOS，但必须在主线程 + NSApplication 事件循环里）。
+需在 macOS 真机确认状态栏图标呈现、隐藏后的恢复以及菜单退出流程；`cargo check` 只能验证编译。
 
 ### 3.2 Codex 换 Key / 换模型 / 还原（不可用）
 

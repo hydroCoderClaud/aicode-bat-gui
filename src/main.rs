@@ -14,7 +14,7 @@ use eframe::egui;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use zeroize::Zeroize;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[cfg(target_os = "macos")]
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -165,13 +165,15 @@ struct LauncherApp {
     /// 首帧是否已按屏幕可用空间调整过窗口大小与位置
     window_fitted:  bool,
     // 系统托盘
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     tray_icon:      Option<tray_icon::TrayIcon>,
     #[cfg(windows)]
     hwnd:           isize,
-    #[cfg(windows)]
+    #[cfg(target_os = "macos")]
+    tray_initialized: bool,
+    #[cfg(any(windows, target_os = "macos"))]
     tray_quit:      Arc<AtomicBool>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     tray_switch_tab: Arc<AtomicU8>,  // 0=无, 1=密码助手, 2=换 Key, 3=换模型
     // 密码助手
     keychain_mgr:       keychain::KeychainManager,
@@ -425,13 +427,15 @@ impl LauncherApp {
             pending_delete: false,
             config_search:  String::new(),
             window_fitted:  false,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             tray_icon:      None,
             #[cfg(windows)]
             hwnd:           0,
-            #[cfg(windows)]
+            #[cfg(target_os = "macos")]
+            tray_initialized: false,
+            #[cfg(any(windows, target_os = "macos"))]
             tray_quit:      Arc::new(AtomicBool::new(false)),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             tray_switch_tab: Arc::new(AtomicU8::new(0)),
             keychain_mgr,
             kc_selected_id:     String::new(),
@@ -4120,8 +4124,93 @@ impl eframe::App for LauncherApp {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        if !self.tray_initialized {
+            self.tray_initialized = true;
+            let icon_result = image::load_from_memory(include_bytes!("../assets/app-tray.ico"))
+                .map_err(|error| error.to_string())
+                .and_then(|img| {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = (rgba.width(), rgba.height());
+                    tray_icon::Icon::from_rgba(rgba.into_raw(), w, h)
+                        .map_err(|error| error.to_string())
+                });
+            match icon_result {
+                Ok(icon) => {
+                    use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
+
+                    let menu = Menu::new();
+                    let item_show = MenuItem::new("显示主窗口", true, None);
+                    let item_keychain = MenuItem::new("密码助手", true, None);
+                    let item_codex = MenuItem::new("Codex 换 Key", true, None);
+                    let item_codex_model = MenuItem::new("Codex 换模型", true, None);
+                    let item_quit = MenuItem::new("退出 zysAITools", true, None);
+                    let _ = menu.append(&item_show);
+                    let _ = menu.append(&PredefinedMenuItem::separator());
+                    let _ = menu.append(&item_keychain);
+                    let _ = menu.append(&item_codex);
+                    if ENABLE_CODEX_MODEL {
+                        let _ = menu.append(&item_codex_model);
+                    }
+                    let _ = menu.append(&PredefinedMenuItem::separator());
+                    let _ = menu.append(&item_quit);
+
+                    let show_id = item_show.id().clone();
+                    let keychain_id = item_keychain.id().clone();
+                    let codex_id = item_codex.id().clone();
+                    let codex_model_id = item_codex_model.id().clone();
+                    let quit_id = item_quit.id().clone();
+                    let ctx = ctx.clone();
+                    let tab_flag = self.tray_switch_tab.clone();
+                    let quit_flag = self.tray_quit.clone();
+
+                    tray_icon::menu::MenuEvent::set_event_handler(Some(
+                        move |event: tray_icon::menu::MenuEvent| {
+                            if event.id == show_id {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            } else if event.id == keychain_id {
+                                tab_flag.store(1, Ordering::Relaxed);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            } else if event.id == codex_id {
+                                tab_flag.store(2, Ordering::Relaxed);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            } else if event.id == codex_model_id {
+                                tab_flag.store(3, Ordering::Relaxed);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            } else if event.id == quit_id {
+                                quit_flag.store(true, Ordering::Relaxed);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        },
+                    ));
+
+                    match tray_icon::TrayIconBuilder::new()
+                        .with_tooltip(APP_NAME)
+                        .with_icon(icon)
+                        .with_menu(Box::new(menu))
+                        .build()
+                    {
+                        Ok(tray) => self.tray_icon = Some(tray),
+                        Err(error) => {
+                            self.status = format!("❌ 无法创建菜单栏图标：{error}");
+                            eprintln!("failed to create macOS menu bar icon: {error}");
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.status = format!("❌ 无法加载菜单栏图标：{error}");
+                    eprintln!("failed to load macOS menu bar icon: {error}");
+                }
+            }
+        }
+
         // ── 托盘菜单切换标签页 ────────────────────────────────────────────
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         match self.tray_switch_tab.swap(0, Ordering::Relaxed) {
             1 => self.active_tab = AppTab::Keychain,
             2 => self.active_tab = AppTab::Codex,
@@ -4143,6 +4232,18 @@ impl eframe::App for LauncherApp {
             self.vault_last_activity = std::time::Instant::now();
             unsafe { ShowWindow(self.hwnd, SW_HIDE); }
             self.vault_window_hidden = true;
+        }
+
+        #[cfg(target_os = "macos")]
+        if ctx.input(|i| i.viewport().close_requested()) && self.tray_icon.is_some() {
+            if self.tray_quit.swap(false, Ordering::Relaxed) {
+                self.tray_icon.take();
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.vault_last_activity = std::time::Instant::now();
+                self.vault_window_hidden = true;
+            }
         }
 
         // 主题
