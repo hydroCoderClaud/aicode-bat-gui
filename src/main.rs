@@ -1407,7 +1407,7 @@ impl LauncherApp {
         let backup_message = match backup_data_files(
             &self.config_mgr.config_path,
             &self.keychain_mgr.config_path,
-            None,
+            Some(self.config_mgr.data.global.backup_directory.as_str()),
         ) {
             Ok(message) => message,
             Err(error) => {
@@ -1442,21 +1442,58 @@ impl LauncherApp {
         });
         let config_path = std::path::Path::new(&self.config_mgr.config_path);
         let keychain_path = std::path::Path::new(&self.keychain_mgr.config_path);
-        let old_config = std::fs::read(config_path).ok();
-        let old_keychain = std::fs::read(keychain_path).ok();
-        if let Err(error) = secure_store::write_encrypted(config_path, &key, &config_bytes) {
-            self.import_error = format!("写入导入配置失败：{error}");
+        let old_config = match read_file_for_rollback(config_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.import_error = format!("导入前读取本机配置失败：{error}；{backup_message}");
+                self.pending_import = Some(bundle);
+                return;
+            }
+        };
+        let old_keychain = match read_file_for_rollback(keychain_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.import_error = format!("导入前读取本机密码库失败：{error}；{backup_message}");
+                self.pending_import = Some(bundle);
+                return;
+            }
+        };
+        let encrypted_config = match key.encrypt(&config_bytes) {
+            Ok(bytes) => zeroize::Zeroizing::new(bytes),
+            Err(error) => {
+                self.import_error = format!("加密导入配置失败：{error}；{backup_message}");
+                self.pending_import = Some(bundle);
+                return;
+            }
+        };
+        let encrypted_keychain = match key.encrypt(&keychain_bytes) {
+            Ok(bytes) => zeroize::Zeroizing::new(bytes),
+            Err(error) => {
+                self.import_error = format!("加密导入密码库失败：{error}；{backup_message}");
+                self.pending_import = Some(bundle);
+                return;
+            }
+        };
+        if let Err(error) = secure_store::write_atomic(config_path, &encrypted_config) {
+            let rollback = restore_file_state(
+                config_path,
+                old_config.as_ref().map(|bytes| bytes.as_slice()),
+            )
+            .err()
+            .into_iter()
+            .collect::<Vec<_>>();
+            self.import_error = format_import_failure("配置", &error, rollback, &backup_message);
             self.pending_import = Some(bundle);
             return;
         }
-        if let Err(error) = secure_store::write_encrypted(keychain_path, &key, &keychain_bytes) {
-            if let Some(old_config) = old_config.as_deref() {
-                let _ = secure_store::write_atomic(config_path, old_config);
-            }
-            if let Some(old_keychain) = old_keychain.as_deref() {
-                let _ = secure_store::write_atomic(keychain_path, old_keychain);
-            }
-            self.import_error = format!("写入导入密码库失败，已尝试恢复本机数据：{error}");
+        if let Err(error) = secure_store::write_atomic(keychain_path, &encrypted_keychain) {
+            let rollback = restore_import_files(
+                config_path,
+                keychain_path,
+                old_config.as_ref().map(|bytes| bytes.as_slice()),
+                old_keychain.as_ref().map(|bytes| bytes.as_slice()),
+            );
+            self.import_error = format_import_failure("密码库", &error, rollback, &backup_message);
             self.pending_import = Some(bundle);
             return;
         }
@@ -5043,6 +5080,57 @@ fn unregister_context_menu() -> Result<(), String> {
     Ok(())
 }
 
+fn read_file_for_rollback(
+    path: &std::path::Path,
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(zeroize::Zeroizing::new(bytes))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("读取 {} 失败：{error}", path.display())),
+    }
+}
+
+fn restore_file_state(path: &std::path::Path, previous: Option<&[u8]>) -> Result<(), String> {
+    match previous {
+        Some(bytes) => secure_store::write_atomic(path, bytes),
+        None => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("删除新写入的 {} 失败：{error}", path.display())),
+        },
+    }
+}
+
+fn restore_import_files(
+    config_path: &std::path::Path,
+    keychain_path: &std::path::Path,
+    old_config: Option<&[u8]>,
+    old_keychain: Option<&[u8]>,
+) -> Vec<String> {
+    [(config_path, old_config), (keychain_path, old_keychain)]
+        .into_iter()
+        .filter_map(|(path, previous)| restore_file_state(path, previous).err())
+        .collect()
+}
+
+fn format_import_failure(
+    file_label: &str,
+    write_error: &str,
+    rollback_errors: Vec<String>,
+    backup_message: &str,
+) -> String {
+    if rollback_errors.is_empty() {
+        format!(
+            "写入导入{file_label}失败：{write_error}；本机原文件已恢复。{backup_message}"
+        )
+    } else {
+        format!(
+            "写入导入{file_label}失败：{write_error}；本机文件自动恢复未完全成功：{}。请根据导入前备份恢复。{backup_message}",
+            rollback_errors.join("；")
+        )
+    }
+}
+
 // ── 数据备份 ────────────────────────────────────────────────────────────────
 /// 备份到指定目录
 fn backup_to_directory(backup_dir: &std::path::Path, config_path: &str, keychain_path: &str) -> Result<(usize, Vec<String>), String> {
@@ -5088,21 +5176,33 @@ fn backup_data_files(config_path: &str, keychain_path: &str, extra_backup_dir: O
     let (count1, mut warnings) = backup_to_directory(&backup_dir, config_path, keychain_path)?;
 
     // 备份到额外位置（如果配置了）
-    let count2 = if let Some(extra_dir) = extra_backup_dir.filter(|s| !s.is_empty()) {
-        match backup_to_directory(Path::new(extra_dir), config_path, keychain_path) {
-            Ok((count, extra_warnings)) => {
-                warnings.extend(extra_warnings);
-                count
-            },
-            Err(e) => return Err(format!("额外备份目录失败：{}", e))
+    let count2 = if let Some(extra_dir) = extra_backup_dir.filter(|s| !s.trim().is_empty()) {
+        let extra_path = Path::new(extra_dir.trim());
+        let same_as_default = extra_path
+            .canonicalize()
+            .ok()
+            .zip(backup_dir.canonicalize().ok())
+            .is_some_and(|(extra, default)| extra == default);
+        if same_as_default {
+            0
+        } else {
+            match backup_to_directory(extra_path, config_path, keychain_path) {
+                Ok((count, extra_warnings)) => {
+                    warnings.extend(extra_warnings);
+                    count
+                }
+                Err(e) => return Err(format!("额外备份目录失败：{}", e)),
+            }
         }
     } else {
         0
     };
 
-    let mut msg = format!("已备份 {} 个文件到 backup/", count1);
+    let mut msg = format!("已备份 {} 个文件到 {}", count1, backup_dir.display());
     if count2 > 0 {
-        msg.push_str(&format!(" 和 {} 个文件到额外目录", count2));
+        if let Some(extra_dir) = extra_backup_dir.filter(|s| !s.trim().is_empty()) {
+            msg.push_str(&format!("；另备份 {} 个文件到 {}", count2, extra_dir.trim()));
+        }
     }
     if !warnings.is_empty() {
         msg.push_str(&format!("；有 {} 项旧备份未能清理", warnings.len()));
