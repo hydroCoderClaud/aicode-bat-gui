@@ -61,7 +61,7 @@
 
 ### 快照保留上限
 
-- 每次真正写入配置前会创建 `backup/codex_model/<时间戳>/` 快照，保存失败回滚所需的配置、认证文件和会话数据，敏感文件全部用本机 vault 密钥加密。
+- 每次真正写入配置前会创建 `backup/codex_model/<时间戳>/` 快照：保存 `config.toml`，并备份当时存在的 `models.json`、`auth.json` 和 `.codex-global-state.json`；敏感文件由本机 vault 密钥加密。只有本次确有选中会话需要迁移时，才会把 `state_5.sqlite` 一致性副本写入快照；失败回滚会依据会话变更记录撤销本次迁移。
 - 模型切换快照最多保留最近 **20 份**，超出后按时间清理最旧的快照目录（`enforce_snapshot_retention`）。
 
 ---
