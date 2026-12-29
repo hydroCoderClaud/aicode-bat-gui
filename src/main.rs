@@ -194,6 +194,7 @@ struct LauncherApp {
     vault_password:     String,
     vault_password_confirm: String,
     vault_password_visible: bool,
+    vault_password_focus_requested: bool,
     vault_error:        String,
     vault_setup_required: bool,
     vault_metadata_missing: bool,
@@ -445,6 +446,7 @@ impl LauncherApp {
             vault_password:     String::new(),
             vault_password_confirm: String::new(),
             vault_password_visible: false,
+            vault_password_focus_requested: false,
             vault_error:        String::new(),
             vault_setup_required,
             vault_metadata_missing,
@@ -720,21 +722,30 @@ impl LauncherApp {
                                     },
                                 );
                             });
-                            ui.add_sized(
+                            let password_response = ui.add_sized(
                                 [ui.available_width(), 36.0],
                                 egui::TextEdit::singleline(&mut self.vault_password)
+                                    .id_source("vault_password")
                                     .password(!self.vault_password_visible)
                                     .font(egui::FontId::proportional(14.0))
                                     .vertical_align(egui::Align::Center)
                                     .hint_text(if first_setup { "至少 12 个字符" } else { "输入主密码" })
                                     .desired_width(f32::INFINITY),
                             );
+                            if !first_setup && !self.vault_password_focus_requested {
+                                password_response.request_focus();
+                                self.vault_password_focus_requested = true;
+                            }
+                            let submit_with_enter = !first_setup
+                                && password_response.lost_focus()
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter));
                             if first_setup {
                                 ui.add_space(ui_theme::SPACE_2);
                                 ui.label(egui::RichText::new("确认主密码").size(14.0).strong());
                                 ui.add_sized(
                                     [ui.available_width(), 36.0],
                                     egui::TextEdit::singleline(&mut self.vault_password_confirm)
+                                        .return_key(None)
                                         .password(!self.vault_password_visible)
                                         .font(egui::FontId::proportional(14.0))
                                         .vertical_align(egui::Align::Center)
@@ -803,7 +814,7 @@ impl LauncherApp {
                                         .clicked()
                                 },
                             ).inner;
-                            if clicked {
+                            if clicked || submit_with_enter {
                                 self.activate_vault(self.vault_setup_required);
                             }
                                 },
@@ -869,6 +880,7 @@ impl LauncherApp {
         self.kc_selected_id.clear();
         self.vault_password.zeroize();
         self.vault_password_confirm.zeroize();
+        self.vault_password_focus_requested = false;
 
         let config_path = self.config_mgr.config_path.clone();
         let keychain_path = self.keychain_mgr.config_path.clone();
@@ -1147,12 +1159,14 @@ impl LauncherApp {
                     ui.label("为迁移包设置密码。另一台机器导入时需要输入此密码。建议与本机主密码不同。 ");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.export_password)
+                            .return_key(None)
                             .password(true)
                             .hint_text("至少 12 个字符")
                             .desired_width(300.0),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.export_password_confirm)
+                            .return_key(None)
                             .password(true)
                             .hint_text("再次输入")
                             .desired_width(300.0),
@@ -1185,6 +1199,7 @@ impl LauncherApp {
                     ui.label("输入导出迁移包时设置的密码。导入前会自动加密备份本机数据。 ");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.import_password)
+                            .return_key(None)
                             .password(true)
                             .hint_text("迁移包密码")
                             .desired_width(300.0),
@@ -1692,11 +1707,13 @@ impl LauncherApp {
                         .show(ui, |ui| {
                             ui.label("名称:");
                             ui.add(egui::TextEdit::singleline(&mut form.name)
+                                .return_key(None)
                                 .desired_width(ui.available_width()));
                             ui.end_row();
 
                             ui.label("标签:");
                             ui.add(egui::TextEdit::singleline(&mut form.tags_text)
+                                .return_key(None)
                                 .hint_text("逗号分隔，如: 云服务, 工作")
                                 .desired_width(ui.available_width()));
                             ui.end_row();
@@ -1735,6 +1752,7 @@ impl LauncherApp {
                             handle.dnd_set_drag_payload(i);
                             // 字段名（固定宽度）
                             ui.add(egui::TextEdit::singleline(&mut form.fields[i].0)
+                                .return_key(None)
                                 .hint_text("字段名")
                                 .desired_width(160.0));
 
@@ -1774,6 +1792,7 @@ impl LauncherApp {
                                 if secret && !visible {
                                     ui.add(egui::TextEdit::singleline(&mut form.fields[i].1)
                                         .id_source(("kc_field_value", form.id.as_str(), i))
+                                        .return_key(None)
                                         .hint_text("值")
                                         .password(true)
                                         .desired_width(ui.available_width()));
@@ -2197,7 +2216,8 @@ impl LauncherApp {
                     ui.output_mut(|output| output.copied_text = key.as_str().to_owned());
                 }
                 ui.label("Key 名称");
-                ui.add(egui::TextEdit::singleline(&mut self.codex_key_rename).desired_width(260.0));
+                ui.add(egui::TextEdit::singleline(&mut self.codex_key_rename)
+                    .return_key(None).desired_width(260.0));
                 if ui.button("保存名称").clicked() {
                     if let Some(id) = selected.as_ref() {
                         if self.codex_key_rename.trim().is_empty() {
@@ -2227,8 +2247,10 @@ impl LauncherApp {
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("新增 Key");
-            ui.add(egui::TextEdit::singleline(&mut self.codex_key_label).desired_width(200.0).hint_text("新 Key 名称（可选）"));
-            ui.add(egui::TextEdit::singleline(&mut self.codex_key_input).password(true).desired_width(360.0).hint_text("新 API Key"));
+            ui.add(egui::TextEdit::singleline(&mut self.codex_key_label)
+                .return_key(None).desired_width(200.0).hint_text("新 Key 名称（可选）"));
+            ui.add(egui::TextEdit::singleline(&mut self.codex_key_input)
+                .return_key(None).password(true).desired_width(360.0).hint_text("新 API Key"));
             if ui.button("添加 Key").clicked() {
                 self.add_codex_provider_key(provider);
             }
@@ -2576,8 +2598,10 @@ impl LauncherApp {
                             ui.group(|ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.add(egui::TextEdit::singleline(&mut self.codex_new_provider)
+                                        .return_key(None)
                                         .desired_width(150.0).hint_text("端点 ID，例如 kimi"));
                                     ui.add(egui::TextEdit::singleline(&mut self.codex_new_provider_url)
+                                        .return_key(None)
                                         .desired_width(360.0).hint_text("端点地址，例如 https://gateway.example/v1"));
                                     if ui.button("添加端点").clicked() {
                                         self.codex_add_endpoint_open =
@@ -2610,9 +2634,11 @@ impl LauncherApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.label("端点名称");
                             ui.add(egui::TextEdit::singleline(&mut target.settings.name)
+                                .return_key(None)
                                 .desired_width(180.0).hint_text(&target.endpoint.label));
                             ui.label("端点地址");
                             let url_changed = ui.add(egui::TextEdit::singleline(&mut target.settings.base_url)
+                                .return_key(None)
                                 .desired_width(320.0).hint_text("https://api.example.com/v1"))
                                 .changed();
                             if url_changed && target.settings.base_url.trim() != base_url_before_edit.trim() {
@@ -2693,6 +2719,7 @@ impl LauncherApp {
                                     });
                             } else {
                                 manual_model_changed = ui.add(egui::TextEdit::singleline(&mut target.settings.model)
+                                    .return_key(None)
                                     .desired_width(180.0).hint_text("输入模型名")).changed();
                             }
                             ui.label("推理等级");
@@ -2733,6 +2760,7 @@ impl LauncherApp {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label("此模型可用档位");
                                 ui.add(egui::TextEdit::singleline(&mut self.codex_model_effort_edit_text)
+                                    .return_key(None)
                                     .desired_width(360.0)
                                     .hint_text("例如 low, medium, high"));
                                 if ui.button("保存此模型档位").clicked() {
@@ -2798,7 +2826,7 @@ impl LauncherApp {
                     ui.label("config.toml");
                     if ui.add_enabled(can_start, egui::TextEdit::singleline(
                         &mut self.config_mgr.data.global.codex_config_path,
-                    ).hint_text("留空使用用户目录下的 .codex/config.toml")).changed()
+                    ).return_key(None).hint_text("留空使用用户目录下的 .codex/config.toml")).changed()
                     {
                         if let Err(error) = self.config_mgr.save() {
                             self.status = format!("❌ 保存配置路径失败：{error}");
@@ -2808,13 +2836,13 @@ impl LauncherApp {
                         ui.label("进程名");
                         if ui.add_enabled(can_start, egui::TextEdit::singleline(
                             &mut self.config_mgr.data.global.codex_process_name,
-                        ).desired_width(150.0).hint_text(codex::DEFAULT_PROCESS_NAME)).changed() {
+                        ).return_key(None).desired_width(150.0).hint_text(codex::DEFAULT_PROCESS_NAME)).changed() {
                             let _ = self.config_mgr.save();
                         }
                         ui.label("App ID");
                         if ui.add_enabled(can_start, egui::TextEdit::singleline(
                             &mut self.config_mgr.data.global.codex_app_id,
-                        ).desired_width(230.0).hint_text(codex::DEFAULT_APP_ID)).changed() {
+                        ).return_key(None).desired_width(230.0).hint_text(codex::DEFAULT_APP_ID)).changed() {
                             let _ = self.config_mgr.save();
                         }
                     });
@@ -2936,6 +2964,7 @@ impl LauncherApp {
             filters_changed |= ui
                 .add(
                     egui::TextEdit::singleline(&mut self.codex_thread_query)
+                        .return_key(None)
                         .hint_text("标题或会话 ID")
                         .desired_width(140.0),
                 )
@@ -2996,24 +3025,66 @@ impl LauncherApp {
             },
             pages,
         ));
+        let row_height = ui.text_style_height(&egui::TextStyle::Body).max(ui.spacing().interact_size.y);
+        let checkbox_width = ui.spacing().interact_size.x;
+        let row_width = ui.available_width();
+        let model_font = egui::TextStyle::Body.resolve(ui.style());
+        let text_color = ui.visuals().text_color();
+        let model_width = self.codex_session_results.rows.iter().map(|row| {
+            let label = format!("{} / {}", row.provider, row.model);
+            ui.fonts(|fonts| fonts.layout_no_wrap(label, model_font.clone(), text_color).size().x)
+        }).fold(0.0_f32, f32::max).min((row_width * 0.35).max(100.0));
+        let grid_gap = 8.0;
+        let title_width = (row_width - checkbox_width - model_width - grid_gap * 2.0).max(0.0);
         for row in &self.codex_session_results.rows {
             let mut selected = self.codex_thread_selected.contains(&row.id);
-            let name = if row.title.is_empty() {
-                &row.id
-            } else {
-                &row.title
-            };
-            let project = if row.project.is_empty() {
-                "无工程"
-            } else {
-                &row.project
-            };
-            let title = format!("{project} · {name} · {} / {}", row.provider, row.model);
-            if ui
-                .checkbox(&mut selected, title)
-                .on_hover_text(&row.updated)
-                .changed()
-            {
+            let name = if row.title.is_empty() { &row.id } else { &row.title };
+            let project = if row.project.is_empty() { "无工程" } else { &row.project };
+            let full_title = format!("{project} · {name}");
+            let model_label = format!("{} / {}", row.provider, row.model);
+            let mut changed = false;
+            ui.allocate_ui_with_layout(
+                egui::vec2(row_width, row_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |row_ui| {
+                    let checkbox = row_ui.add_sized(
+                        egui::vec2(checkbox_width, row_height),
+                        egui::Checkbox::new(&mut selected, ""),
+                    );
+                    changed = checkbox.changed();
+                    checkbox.on_hover_text(&row.updated);
+
+                    row_ui.add_space(grid_gap);
+                    row_ui.allocate_ui_with_layout(
+                        egui::vec2(title_width, row_height),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |title_ui| {
+                            title_ui.set_min_width(title_width);
+                            title_ui.add(
+                                egui::Label::new(&full_title)
+                                    .halign(egui::Align::LEFT)
+                                    .truncate(),
+                            ).on_hover_text(&full_title);
+                        },
+                    );
+
+                    row_ui.add_space(grid_gap);
+                    let (model_rect, model_response) = row_ui.allocate_exact_size(
+                        egui::vec2(model_width, row_height),
+                        egui::Sense::hover(),
+                    );
+                    row_ui.painter().text(
+                        model_rect.right_center(),
+                        egui::Align2::RIGHT_CENTER,
+                        &model_label,
+                        model_font.clone(),
+                        text_color,
+                    );
+                    model_response.on_hover_text(&model_label);
+                },
+            );
+
+            if changed {
                 if selected {
                     self.codex_thread_selected.insert(row.id.clone());
                 } else {
@@ -4117,6 +4188,7 @@ impl eframe::App for LauncherApp {
             ui.add_space(4.0);
             let search_resp = ui.add(
                 egui::TextEdit::singleline(&mut self.config_search)
+                    .return_key(None)
                     .hint_text("🔍 搜索配置...")
                     .desired_width(f32::INFINITY)
             );
@@ -4183,11 +4255,13 @@ impl eframe::App for LauncherApp {
                             .show(ui, |ui| {
                                 form_row(ui, "名称:", |ui| {
                                     ui.add(egui::TextEdit::singleline(&mut form.name)
+                                        .return_key(None)
                                         .desired_width(f32::INFINITY));
                                 });
 
                                 form_row(ui, "描述:", |ui| {
                                     ui.add(egui::TextEdit::singleline(&mut form.description)
+                                        .return_key(None)
                                         .hint_text("备注说明（可选）")
                                         .desired_width(f32::INFINITY));
                                 });
@@ -4202,6 +4276,7 @@ impl eframe::App for LauncherApp {
                                             ui.output_mut(|o| o.copied_text = form.base_url.clone());
                                         }
                                         ui.add(egui::TextEdit::singleline(&mut form.base_url)
+                                            .return_key(None)
                                             .hint_text("https://...")
                                             .desired_width(ui.available_width()));
                                     });
@@ -4223,6 +4298,7 @@ impl eframe::App for LauncherApp {
                                         }
                                         ui.add(
                                             egui::TextEdit::singleline(&mut form.key)
+                                                .return_key(None)
                                                 .password(!form.key_visible)
                                                 .hint_text("API 密钥")
                                                 .desired_width(ui.available_width()),
@@ -4232,12 +4308,14 @@ impl eframe::App for LauncherApp {
 
                                 form_row(ui, "代理:", |ui| {
                                     ui.add(egui::TextEdit::singleline(&mut form.proxy)
+                                        .return_key(None)
                                         .hint_text("http://127.0.0.1:7890")
                                         .desired_width(f32::INFINITY));
                                 });
 
                                 form_row(ui, "命令参数:", |ui| {
                                     ui.add(egui::TextEdit::singleline(&mut form.command_args)
+                                        .return_key(None)
                                         .hint_text("附加到启动命令后，如 --model claude-haiku-4-5 或 --model gemini-3.1-pro-preview")
                                         .desired_width(f32::INFINITY));
                                 });
@@ -4284,6 +4362,7 @@ impl eframe::App for LauncherApp {
                                 }
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut form.directory)
+                                        .return_key(None)
                                         .hint_text("启动时的工作目录")
                                         .desired_width(ui.available_width()),
                                 );
@@ -4333,6 +4412,7 @@ impl eframe::App for LauncherApp {
                             ui.label("额外备份目录:");
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.config_mgr.data.global.backup_directory)
+                                    .return_key(None)
                                     .hint_text("可选，留空则只备份到程序目录下的 backup/")
                                     .desired_width(250.0),
                             ).on_hover_text("额外备份目录，配置后会同时备份到两个位置");

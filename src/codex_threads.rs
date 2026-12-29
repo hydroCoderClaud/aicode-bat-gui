@@ -30,7 +30,7 @@ pub fn db_path(config_path: &Path) -> PathBuf {
 
 const SESSION_ROWS: &str = "
     WITH sessions AS (
-        SELECT t.id, COALESCE(NULLIF(t.title, ''), NULLIF(t.first_user_message, ''), '') AS title,
+        SELECT t.id, COALESCE(NULLIF(t.name, ''), NULLIF(t.title, ''), NULLIF(t.first_user_message, ''), '') AS title,
                COALESCE(NULLIF(TRIM(p.name), ''), project_folder(t.cwd)) AS project,
                COALESCE(t.model_provider, '') AS provider, COALESCE(t.model, '') AS model,
                COALESCE(datetime(t.updated_at, 'unixepoch', 'localtime'), '') AS updated,
@@ -415,6 +415,7 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE threads (
                 id TEXT PRIMARY KEY,
+                name TEXT,
                 title TEXT,
                 first_user_message TEXT,
                 model TEXT,
@@ -483,6 +484,30 @@ mod tests {
         let current = matching_selection(&config, &ids, "", "", "").unwrap();
         assert_eq!(current.len(), 2);
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefers_saved_name_then_falls_back_to_title_and_message() {
+        let (dir, config) = temp_config();
+        seed(&config);
+        let conn = rusqlite::Connection::open(db_path(&config)).unwrap();
+        conn.execute(
+            "UPDATE threads SET name='短标题' WHERE id='a'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE threads SET title='', first_user_message='首条消息' WHERE id='b'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let named = session_page(&config, "", "", "短标题", 0).unwrap();
+        assert_eq!(named.rows[0].title, "短标题");
+        let fallback = session_page(&config, "", "", "首条消息", 0).unwrap();
+        assert_eq!(fallback.rows[0].title, "首条消息");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

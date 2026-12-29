@@ -87,7 +87,6 @@ pub fn install_fonts(ctx: &egui::Context) {
     let ui_candidates: &[&str] = if cfg!(windows) {
         &[
             r"C:\Windows\Fonts\msyh.ttc",
-            r"C:\Windows\Fonts\msyhbd.ttc",
             r"C:\Windows\Fonts\segoeui.ttf",
             r"C:\Windows\Fonts\simhei.ttf",
         ]
@@ -103,10 +102,32 @@ pub fn install_fonts(ctx: &egui::Context) {
         ]
     };
 
+    let bold_ui_candidates: &[&str] = if cfg!(windows) {
+        &[r"C:\Windows\Fonts\msyhbd.ttc", r"C:\Windows\Fonts\segoeuib.ttf"]
+    } else if cfg!(target_os = "macos") {
+        &["/System/Library/Fonts/Supplemental/Arial Bold.ttf"]
+    } else {
+        &[
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ]
+    };
+
     if let Some(data) = ui_candidates.iter().find_map(|p| std::fs::read(p).ok()) {
         fonts
             .font_data
-            .insert("ui".to_owned(), FontData::from_owned(data));
+            .insert("ui".to_owned(), FontData::from_owned(data.clone()));
+        let bold_data = bold_ui_candidates
+            .iter()
+            .find_map(|path| std::fs::read(path).ok())
+            .unwrap_or(data);
+        fonts
+            .font_data
+            .insert("ui-bold".to_owned(), FontData::from_owned(bold_data));
+        fonts.families.insert(
+            FontFamily::Name("ui-bold".into()),
+            vec!["ui-bold".to_owned(), "ui".to_owned()],
+        );
         if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
             list.insert(0, "ui".to_owned());
         }
@@ -281,7 +302,9 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 /// 卡片内的小标题
 pub fn section_title(ui: &mut egui::Ui, text: &str) {
     ui.label(
-        egui::RichText::new(text).size(16.0).strong(),
+        egui::RichText::new(text)
+            .font(FontId::new(15.0, FontFamily::Name("ui-bold".into())))
+            .color(ui.visuals().text_color()),
     );
     ui.add_space(SPACE_2);
 }

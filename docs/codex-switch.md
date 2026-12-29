@@ -69,6 +69,8 @@
 ## 4. 会话列表与迁移
 
 - 会话来自 `state_5.sqlite` 的 `threads` 表（关联 `projects` 表），只列未归档会话。
+- 列表标题及标题搜索使用 `threads.name`、`threads.title`、`threads.first_user_message` 的首个非空值，依次回退；因此 Codex 已保存的短标题优先于初始标题和首条消息。
+- 列表每行单行显示工程与会话标题，超出可用宽度时以省略号截断，悬停可查看完整标题；模型名称在行尾右对齐。
 - 筛选条件为工程、Provider、标题/ID 搜索的交集（AND），不做「排除当前端点」的隐式过滤。切换目标端点也不会自动清空用户勾选的会话 ID（仅剔除已归档或不存在的 ID）。
 - 勾选确认框会提示勾选总数以及当前筛选结果之外的勾选条数；只有勾选且当前 `model_provider / model / reasoning_effort` 与目标不完全一致的会话才会被迁移。
 - 更新会话时三列 `model_provider`、`model`、`reasoning_effort` 同步写入目标值。
