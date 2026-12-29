@@ -208,6 +208,14 @@ pub fn encrypt_legacy_file(path: &Path, key: &VaultKey) -> Result<(), String> {
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_inner(path, bytes, false)
+}
+
+pub(crate) fn write_atomic_durable(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_inner(path, bytes, true)
+}
+
+fn write_atomic_inner(path: &Path, bytes: &[u8], durable: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
@@ -215,9 +223,19 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut temp_name = path.as_os_str().to_owned();
     temp_name.push(".tmp-zysaitools");
     let temp = std::path::PathBuf::from(temp_name);
-    std::fs::write(&temp, bytes)
-        .map_err(|e| format!("写入临时文件 {} 失败：{e}", temp.display()))?;
-
+    let prepared = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(bytes)?;
+        if durable {
+            file.sync_all()?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = prepared {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("写入临时文件 {} 失败：{error}", temp.display()));
+    }
     replace_file(&temp, path)
 }
 

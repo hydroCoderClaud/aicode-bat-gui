@@ -50,6 +50,61 @@ impl Drop for Config {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodexEndpointSettings {
+    pub model: String,
+    pub effort: String,
+    pub catalog: String,
+    pub efforts: Vec<String>,
+    pub name: String,
+    pub base_url: String,
+    pub model_efforts: BTreeMap<String, String>,
+    /// 手工设置的档位列表，刷新远程目录时按模型 ID 恢复。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_effort_options: BTreeMap<String, Vec<String>>,
+    pub online_catalog: bool,
+    pub imported_base_url: String,
+    /// Codex 格式模型目录内容，和端点配置一起加密保存。
+    pub catalog_json: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodexProviderKeys {
+    pub keys: BTreeMap<String, CodexKeyEntry>,
+    pub selected: String,
+}
+
+/// 加密保存的单端点配置镜像。端点名称决定文件名，provider ID 保持稳定。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodexEndpointFile {
+    pub provider: String,
+    pub settings: CodexEndpointSettings,
+    pub keys: CodexProviderKeys,
+}
+
+impl Default for CodexEndpointFile {
+    fn default() -> Self {
+        Self { provider: String::new(), settings: CodexEndpointSettings::default(), keys: CodexProviderKeys::default() }
+    }
+}
+
+impl CodexProviderKeys {
+    pub fn add(&mut self, name: String, key: String) -> String {
+        if let Some((id, _)) = self.keys.iter().find(|(_, entry)| entry.key == key) {
+            return id.clone();
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        self.keys.insert(id.clone(), CodexKeyEntry { key, source: name });
+        if self.selected.is_empty() {
+            self.selected = id.clone();
+        }
+        id
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Global {
     pub last_directory: String,
@@ -60,9 +115,9 @@ pub struct Global {
     pub vault_lock_timeout_minutes: Option<u32>, // None = 不自动锁定
     // ── Codex 换 Key（第三个 tab）────────────────────────────────────────
     #[serde(default)]
-    pub codex_old_key: String,      // 界面上的「当前 key」：auth.json 里正在使用的 key
+    pub codex_old_key: String,      // 仅用于一次性导入旧数据，迁移后不再写出
     #[serde(default)]
-    pub codex_new_key: String,      // 界面上的「替换为 key」：待写入 auth.json 的 key
+    pub codex_new_key: String,      // 仅用于一次性导入旧数据，迁移后不再写出
     #[serde(default)]
     pub codex_auth_path: String,    // 为空 = %USERPROFILE%\.codex\auth.json
     #[serde(default)]
@@ -75,6 +130,55 @@ pub struct Global {
     pub codex_key_history: Vec<CodexKeyEntry>, // Key 记录列表（最新在前），仅保存在本机配置里
     #[serde(default)]
     pub codex_deepseek_key: String, // 加密保存在本软件数据中，不写入模板文件
+    #[serde(default)]
+    pub codex_acc_model: String, // Codex ACC 端点的默认模型
+    #[serde(default)]
+    pub codex_acc_effort: String, // Codex ACC 端点的默认推理档位
+    #[serde(default)]
+    pub codex_deepseek_model: String, // Codex DeepSeek 端点的默认模型
+    #[serde(default)]
+    pub codex_deepseek_effort: String, // Codex DeepSeek 端点的默认推理档位
+    #[serde(default)]
+    pub codex_endpoints: BTreeMap<String, CodexEndpointSettings>,
+    #[serde(default)]
+    pub codex_provider_keys: BTreeMap<String, CodexProviderKeys>,
+    #[serde(default)]
+    pub codex_provider_keys_migrated: bool,
+}
+
+impl Global {
+    pub fn import_codex_keys(&mut self, acc_current: Option<&str>, deepseek_current: Option<&str>) {
+        if self.codex_provider_keys_migrated {
+            return;
+        }
+        let acc = self.codex_provider_keys.entry("acc".into()).or_default();
+        for (name, key) in [
+            ("原当前 Key", acc_current.unwrap_or(&self.codex_old_key)),
+            ("原替换 Key", &self.codex_new_key),
+        ] {
+            if !key.trim().is_empty() {
+                acc.add(name.into(), key.trim().into());
+            }
+        }
+        for (index, entry) in self.codex_key_history.iter().enumerate() {
+            if !entry.key.trim().is_empty() {
+                let name = if entry.source.trim().is_empty() {
+                    format!("历史 Key {}", index + 1)
+                } else {
+                    entry.source.clone()
+                };
+                acc.add(name, entry.key.trim().into());
+            }
+        }
+        let key = deepseek_current.filter(|key| !key.trim().is_empty());
+        let deepseek = self.codex_provider_keys.entry("deepseek".into()).or_default();
+        for key in [key.unwrap_or_default(), &self.codex_deepseek_key] {
+            if !key.trim().is_empty() {
+                deepseek.add("原 DeepSeek Key".into(), key.trim().into());
+            }
+        }
+        self.codex_provider_keys_migrated = true;
+    }
 }
 
 impl Drop for Global {
@@ -137,64 +241,8 @@ fn default_env_hints() -> String {
         .to_string()
 }
 
-/// auth.json 已经变成「替换为」的 key，说明上一次对调的界面状态没来得及落盘：
-/// 把「当前 key / 替换为」对调回来，返回是否发生了调整。
-pub fn reconcile_codex_key_slots(old_key: &mut String, new_key: &mut String, current: &str) -> bool {
-    let current = current.trim();
-    if current.is_empty() {
-        return false;
-    }
-    if new_key.trim() == current && old_key.trim() != current {
-        let previous_old = std::mem::take(old_key);
-        *old_key = current.to_string();
-        *new_key = previous_old;
-        true
-    } else {
-        false
-    }
-}
-
-/// 让「当前 key」始终跟随 auth.json：先修正上次没来得及落盘的对调，
-/// 再把「当前 key」对齐到真实值。返回是否改动了配置。
-pub fn adopt_codex_current_key(old_key: &mut String, new_key: &mut String, current: &str) -> bool {
-    let mut changed = reconcile_codex_key_slots(old_key, new_key, current);
-    let current = current.trim();
-    if !current.is_empty() && old_key.trim() != current {
-        *old_key = current.to_string();
-        changed = true;
-    }
-    changed
-}
-
-/// 配置文件写入锁：UI 线程与后台线程（换 Key / 换模型）都会写 launcher_config.json，
-/// 必须串行化，避免两份 write 交错写出半截 JSON。
+/// 配置文件写入锁：避免并发 save 交错写出半截 JSON。
 static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// 后台线程用：把「当前 key / 替换为」直接写成指定值。
-/// 绝对赋值，重复执行结果一致，避免「换了 key 但界面状态没保存」。
-pub fn set_codex_key_slots(
-    config_path: &str,
-    old_key: &str,
-    new_key: &str,
-    vault_key: &VaultKey,
-) -> Result<(), String> {
-    let _guard = CONFIG_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let bytes = secure_store::read_or_migrate(std::path::Path::new(config_path), vault_key)?
-        .ok_or_else(|| format!("配置文件不存在：{config_path}"))?;
-    let mut data: LauncherConfigData = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("解析 {} 失败：{}", config_path, e))?;
-    data.global.codex_old_key = old_key.to_string();
-    data.global.codex_new_key = new_key.to_string();
-    let result = (|| {
-        let content = zeroize::Zeroizing::new(
-            serde_json::to_vec_pretty(&data).map_err(|e| format!("序列化失败：{}", e))?,
-        );
-        secure_store::write_encrypted(std::path::Path::new(config_path), vault_key, &content)
-    })();
-    result
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LauncherConfigData {
@@ -209,6 +257,7 @@ pub struct LauncherConfigData {
 pub struct ConfigManager {
     pub data: LauncherConfigData,
     pub config_path: String,
+    pub endpoint_load_warnings: Vec<String>,
     vault_key: Option<VaultKey>,
 }
 
@@ -229,17 +278,26 @@ impl ConfigManager {
                     codex_config_path: String::new(),
                     codex_key_history: Vec::new(),
                     codex_deepseek_key: String::new(),
+                    codex_acc_model: String::new(),
+                    codex_acc_effort: String::new(),
+                    codex_deepseek_model: String::new(),
+                    codex_deepseek_effort: String::new(),
+                    codex_endpoints: BTreeMap::new(),
+                    codex_provider_keys: BTreeMap::new(),
+                    codex_provider_keys_migrated: false,
                 },
                 tools: vec![],
                 configs: vec![],
                 env_hints: default_env_hints(),
             },
             config_path,
+            endpoint_load_warnings: Vec::new(),
             vault_key: None,
         }
     }
 
     pub fn unlock(&mut self, vault_key: VaultKey) -> Result<(), String> {
+        self.endpoint_load_warnings.clear();
         let path = std::path::Path::new(&self.config_path);
         let was_encrypted = secure_store::file_is_encrypted(path)?;
         let bytes = secure_store::read_or_migrate(path, &vault_key)?;
@@ -247,9 +305,10 @@ impl ConfigManager {
             self.data = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("解析 {} 失败：{e}", self.config_path))?;
         }
+        let had_endpoint_files = self.load_codex_endpoint_files(&vault_key)?;
         let pruned_legacy_hints = self.prune_legacy_env_hints();
         self.vault_key = Some(vault_key);
-        if was_encrypted && !pruned_legacy_hints {
+        if was_encrypted && !pruned_legacy_hints && (had_endpoint_files || self.data.global.codex_endpoints.is_empty()) {
             Ok(())
         } else {
             self.save()
@@ -269,7 +328,114 @@ impl ConfigManager {
             std::path::Path::new(&self.config_path),
             vault_key,
             content.as_slice(),
-        )
+        )?;
+        self.sync_codex_endpoint_files(vault_key)
+    }
+
+    /// 在直接写入主配置后，把端点加密文件同步到同样的内容并清理陈旧文件。
+    pub fn sync_endpoint_files(&self) -> Result<(), String> {
+        let vault_key = self
+            .vault_key
+            .as_ref()
+            .ok_or_else(|| "加密库尚未解锁，不能保存配置".to_string())?;
+        let _guard = CONFIG_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.sync_codex_endpoint_files(vault_key)
+    }
+
+    fn sync_codex_endpoint_files(&self, vault_key: &VaultKey) -> Result<(), String> {
+        let directory = std::path::Path::new(&self.config_path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("codex-endpoints");
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| format!("创建端点配置目录失败：{error}"))?;
+
+        let mut expected = std::collections::HashSet::new();
+        for (provider, settings) in &self.data.global.codex_endpoints {
+            if provider == "acc" { continue; }
+            let display_name = if settings.name.trim().is_empty() { provider } else { settings.name.trim() };
+            let stem = endpoint_file_stem(display_name);
+            let base_filename = format!("{stem}.json.enc");
+            let mut filename = if expected.contains(&base_filename) {
+                format!("{stem}-{}.json.enc", endpoint_file_stem(provider))
+            } else { base_filename };
+            let mut suffix = 2;
+            while expected.contains(&filename) {
+                filename = format!("{stem}-{suffix}.json.enc");
+                suffix += 1;
+            }
+            expected.insert(filename.clone());
+            let profile = CodexEndpointFile {
+                provider: provider.clone(),
+                settings: settings.clone(),
+                keys: self.data.global.codex_provider_keys.get(provider).cloned().unwrap_or_default(),
+            };
+            let bytes = zeroize::Zeroizing::new(
+                serde_json::to_vec_pretty(&profile).map_err(|error| format!("序列化端点配置失败：{error}"))?,
+            );
+            secure_store::write_encrypted(&directory.join(&filename), vault_key, bytes.as_slice())?;
+        }
+
+        let entries = std::fs::read_dir(&directory)
+            .map_err(|error| format!("读取端点配置目录失败：{error}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("读取端点配置项失败：{error}"))?;
+            let path = entry.path();
+            let filename = entry.file_name().to_string_lossy().into_owned();
+            if filename.ends_with(".json.enc") && !expected.contains(&filename) {
+                std::fs::remove_file(&path).map_err(|error| format!("清理旧端点配置失败：{error}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn load_codex_endpoint_files(&mut self, vault_key: &VaultKey) -> Result<bool, String> {
+        let directory = std::path::Path::new(&self.config_path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("codex-endpoints");
+        if !directory.is_dir() { return Ok(false); }
+        let mut loaded = std::collections::HashSet::new();
+        for entry in std::fs::read_dir(&directory)
+            .map_err(|error| format!("读取端点配置目录失败：{error}"))?
+        {
+            let Ok(entry) = entry else {
+                self.endpoint_load_warnings.push("读取一个端点配置目录项失败，已跳过".into());
+                continue;
+            };
+            let path = entry.path();
+            if !entry.file_name().to_string_lossy().ends_with(".json.enc") { continue; }
+            let profile = std::fs::read(&path)
+                .map_err(|error| format!("读取文件失败：{error}"))
+                .and_then(|bytes| vault_key.decrypt(&bytes).map_err(|error| format!("解密失败：{error}")))
+                .and_then(|plain| serde_json::from_slice::<CodexEndpointFile>(&plain)
+                    .map_err(|error| format!("解析失败：{error}")));
+            let profile = match profile {
+                Ok(profile) => profile,
+                Err(error) => {
+                    self.endpoint_load_warnings.push(format!(
+                        "端点配置文件 {} {error}，已回退使用主配置中的副本",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    continue;
+                }
+            };
+            if profile.provider.is_empty() || profile.provider == "acc" { continue; }
+            let CodexEndpointFile { provider, settings, keys: profile_keys } = profile;
+            loaded.insert(provider.clone());
+            if !self.data.global.codex_endpoints.contains_key(&provider) {
+                self.data.global.codex_endpoints.insert(provider.clone(), settings);
+            }
+            let keys = self.data.global.codex_provider_keys.entry(provider).or_default();
+            if keys.keys.is_empty() {
+                *keys = profile_keys;
+            }
+        }
+        Ok(self.data.global.codex_endpoints.keys()
+            .filter(|provider| provider.as_str() != "acc")
+            .all(|provider| loaded.contains(provider)))
     }
 
     pub fn vault_key(&self) -> Result<VaultKey, String> {
@@ -396,6 +562,20 @@ impl ConfigManager {
     }
 }
 
+fn endpoint_file_stem(name: &str) -> String {
+    let stem = name.trim().chars().map(|character| {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+            character.to_ascii_lowercase()
+        } else if character.is_whitespace() {
+            '-'
+        } else {
+            '_'
+        }
+    }).collect::<String>();
+    let stem = stem.trim_matches(['-', '_', '.']);
+    if stem.is_empty() { "endpoint".into() } else { stem.into() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,82 +607,81 @@ mod tests {
         assert_eq!(data.global.codex_key_history[0].source, "账号A");
     }
 
-    #[test]
-    fn reconciles_interrupted_key_swap() {
-        let mut old = "sk-a".to_string();
-        let mut new = "sk-b".to_string();
-        // auth.json 已经切到「替换为」的 key，说明上次对调的界面状态丢了
-        assert!(reconcile_codex_key_slots(&mut old, &mut new, "sk-b"));
-        assert_eq!(old, "sk-b");
-        assert_eq!(new, "sk-a");
-        // 已经校正后不应再次对调
-        assert!(!reconcile_codex_key_slots(&mut old, &mut new, "sk-b"));
-        assert_eq!(old, "sk-b");
-        assert_eq!(new, "sk-a");
-    }
+
+
+
 
     #[test]
-    fn does_not_reconcile_unknown_key() {
-        let mut old = "sk-a".to_string();
-        let mut new = "sk-b".to_string();
-        assert!(!reconcile_codex_key_slots(&mut old, &mut new, "sk-c"));
-        assert!(!reconcile_codex_key_slots(&mut old, &mut new, ""));
-        assert_eq!(old, "sk-a");
-        assert_eq!(new, "sk-b");
-    }
-
-    #[test]
-    fn adopts_auth_key_when_slots_are_stale() {
-        let mut old = "sk-a".to_string();
-        let mut new = "sk-b".to_string();
-        // auth.json 里是第三个 key：把「当前 key」对齐到真实值，「替换为」保持不变
-        assert!(adopt_codex_current_key(&mut old, &mut new, "sk-c"));
-        assert_eq!(old, "sk-c");
-        assert_eq!(new, "sk-b");
-        // 已经一致时不再改动
-        assert!(!adopt_codex_current_key(&mut old, &mut new, "sk-c"));
-    }
-
-    #[test]
-    fn adopt_prefers_reconcile_before_alignment() {
-        let mut old = "sk-a".to_string();
-        let mut new = "sk-b".to_string();
-        // auth.json 已是「替换为」的 key：先对调（newkey 记成 sk-a），再把当前 key 对齐
-        assert!(adopt_codex_current_key(&mut old, &mut new, "sk-b"));
-        assert_eq!(old, "sk-b");
-        assert_eq!(new, "sk-a");
-    }
-
-    #[test]
-    fn set_codex_key_slots_is_idempotent() {
-        let dir =
-            std::env::temp_dir().join(format!("config-test-{}", uuid::Uuid::new_v4()));
+    fn corrupt_endpoint_file_falls_back_to_main_config_on_unlock() {
+        let dir = std::env::temp_dir().join(format!("config-endpoint-corrupt-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("launcher_config.json");
-        std::fs::write(
-            &path,
-            r#"{"global":{"last_directory":"","default_config":""},"tools":[],"configs":[]}"#,
-        )
-        .unwrap();
+        let vault_key = VaultKey::create("a sufficiently long passphrase", &dir.join(".vault")).unwrap();
+        let mut manager = ConfigManager::new(path.to_string_lossy().into_owned());
+        manager.vault_key = Some(vault_key.clone());
+        manager.data.global.codex_endpoints.insert("kimi".into(), CodexEndpointSettings {
+            name: "kimi".into(),
+            base_url: "https://api.moonshot.cn/v1".into(),
+            ..Default::default()
+        });
+        manager.save().unwrap();
 
-        let key = VaultKey::create(
-            "a sufficiently long passphrase",
-            &dir.join(".zysaitools.vault"),
-        )
-        .unwrap();
+        let files = std::fs::read_dir(dir.join("codex-endpoints")).unwrap()
+            .filter_map(|entry| entry.ok()).map(|entry| entry.path()).collect::<Vec<_>>();
+        assert_eq!(files.len(), 1);
+        std::fs::write(&files[0], b"corrupted-ciphertext").unwrap();
 
-        let path_str = path.to_string_lossy().to_string();
-        set_codex_key_slots(&path_str, "sk-new", "sk-old", &key).unwrap();
-        set_codex_key_slots(&path_str, "sk-new", "sk-old", &key).unwrap();
-
-        let encrypted = std::fs::read(&path).unwrap();
-        assert!(secure_store::is_encrypted(&encrypted));
-        let plaintext = key.decrypt(&encrypted).unwrap();
-        let data: LauncherConfigData = serde_json::from_slice(&plaintext).unwrap();
-        assert_eq!(data.global.codex_old_key, "sk-new");
-        assert_eq!(data.global.codex_new_key, "sk-old");
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut reloaded = ConfigManager::new(path.to_string_lossy().into_owned());
+        reloaded.unlock(vault_key).unwrap();
+        assert_eq!(reloaded.endpoint_load_warnings.len(), 1);
+        assert_eq!(reloaded.data.global.codex_endpoints["kimi"].base_url, "https://api.moonshot.cn/v1");
+        std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn main_config_wins_over_stale_endpoint_sidecar() {
+        let dir = std::env::temp_dir().join(format!("config-endpoint-stale-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher_config.json");
+        let vault_key = VaultKey::create("a sufficiently long passphrase", &dir.join(".vault")).unwrap();
+        let mut manager = ConfigManager::new(path.to_string_lossy().into_owned());
+        manager.vault_key = Some(vault_key.clone());
+        manager.data.global.codex_endpoints.insert(
+            "kimi".into(),
+            CodexEndpointSettings {
+                name: "kimi".into(),
+                base_url: "https://current.example/v1".into(),
+                ..Default::default()
+            },
+        );
+        manager.save().unwrap();
+
+        let stale = CodexEndpointFile {
+            provider: "kimi".into(),
+            settings: CodexEndpointSettings {
+                name: "kimi".into(),
+                base_url: "https://stale.example/v1".into(),
+                ..Default::default()
+            },
+            keys: CodexProviderKeys::default(),
+        };
+        let bytes = serde_json::to_vec(&stale).unwrap();
+        secure_store::write_encrypted(
+            &dir.join("codex-endpoints").join("kimi.json.enc"),
+            &vault_key,
+            &bytes,
+        )
+        .unwrap();
+
+        let mut reloaded = ConfigManager::new(path.to_string_lossy().into_owned());
+        reloaded.unlock(vault_key).unwrap();
+        assert_eq!(
+            reloaded.data.global.codex_endpoints["kimi"].base_url,
+            "https://current.example/v1"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
 
     #[test]
     fn migrates_legacy_config_to_encrypted_storage() {
@@ -528,5 +707,23 @@ mod tests {
         reopened.unlock(key.clone()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn imports_legacy_provider_keys_once_and_preserves_provider_boundaries() {
+        let mut global: Global = serde_json::from_str(r#"{
+            "last_directory":"","default_config":"",
+            "codex_old_key":"legacy-current","codex_new_key":"acc-spare",
+            "codex_key_history":["acc-spare",{"key":"acc-other","source":"Other"}],
+            "codex_deepseek_key":"ds-saved"
+        }"#).unwrap();
+        global.import_codex_keys(Some("acc-live"), Some("ds-live"));
+        let acc = &global.codex_provider_keys["acc"];
+        assert_eq!(acc.keys.len(), 3);
+        assert_eq!(acc.keys[&acc.selected].key, "acc-live");
+        let ds = &global.codex_provider_keys["deepseek"];
+        assert_eq!(ds.keys.len(), 2);
+        assert_eq!(ds.keys[&ds.selected].key, "ds-live");
+        global.import_codex_keys(Some("changed-outside"), None);
+        assert_eq!(global.codex_provider_keys["acc"].keys.len(), 3);
     }
 }

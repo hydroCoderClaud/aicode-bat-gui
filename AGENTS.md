@@ -58,8 +58,8 @@ cp target/release/zysAITools.exe exe/zysAITools.exe
 | `config.rs` | 数据结构 (`Tool`, `Config`, `Global`, `LauncherConfigData`) + `ConfigManager` CRUD |
 | `launcher.rs` | 启动机制：Windows 写 `.ps1` 并用 `wt` 开 PowerShell 窗口；macOS 写 `.command` 并 `open -a Terminal` |
 | `keychain.rs` | 密码助手：加密 `keychain.json` 的 CRUD 与搜索 |
-| `codex.rs` | Codex 换 Key：关闭/拉起 ChatGPT 桌面版、读写 `~/.codex/auth.json` |
-| `codex_model.rs` | Codex 换模型：合并写入 `~/.codex/config.toml`、备份/回滚/还原、同步桌面版模型选择 |
+| `codex.rs` | Codex 进程控制与 `auth.json` 认证键读写辅助 |
+| `codex_model.rs` | Codex 端点/模型/Key 统一切换：合并写入 `config.toml`、ACC 写 `auth.json`、加密快照/失败回滚、同步桌面模型选择 |
 | `codex_threads.rs` | 旧会话迁移：读写 `~/.codex/state_5.sqlite` 的 `threads` 表 |
 
 ### Config File (`launcher_config.json`)
@@ -86,6 +86,6 @@ Structure:
 - **Launch mechanism**: Windows 写 `.ps1`（`$env:` 赋值 + 命令）到 `%TEMP%`，用 `wt -d <dir> powershell -NoExit -File` 在新终端执行；macOS 写 `.command`（`export` + `exec zsh -i`）并 `open -a Terminal`。
 - **AICLI 只服务 Claude Code**: 启动命令固定为 `claude`，环境变量固定为 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` 或 `ANTHROPIC_API_KEY` / `HTTPS_PROXY`，`extra_env` 最后覆盖。配置里的 `tool` 字段不再影响启动结果。
 - **Window icon**: 窗口/任务栏用多尺寸 `assets/app.ico`（16–256，`image` 解码取最大的 256）；Windows 托盘用 `assets/app-tray.ico`（16–32），避免把 256 缩到 16px 发虚。两者均由 `python3 tools/gen_icon.py <ico> [tray]` 生成。
-- **跨平台边界**: 主路径是 Windows；macOS 有独立分支（`.command` 启动、Unix socket 单实例、`open` 打开网址、菜单栏常驻），Linux 只有 `sh` 启动分支。macOS 尚无进程控制（换 Key / 换模型会提示「仅支持 Windows」）；Finder 右键只在 Windows 提供，macOS 的 Automator Services 实现已删除。非 Windows 目标漏写 `#[cfg]` 只有做目标平台 typecheck 才发现，方法见 [`docs/macos-compat.md`](docs/macos-compat.md)。
-- **Codex 换 Key**: 预检（`auth.json` 可解析且 key 与「当前 key」一致、备份目录可写）→ 关闭 ChatGPT → 备份 `auth.json` → 替换并回读校验（失败从备份回滚）→ 重新拉起 → 成功后对调「当前 key / 替换为 key」并落盘。「当前 key」只读，唯一来源是 `auth.json`；只影响 ACC（`requires_openai_auth`），DeepSeek 的 key 在 `config.toml` 的 `experimental_bearer_token`。细节见 [`docs/codex-switch.md`](docs/codex-switch.md)，实现在 `src/codex.rs`。
-- **Codex 换模型**: 备份 4 个文件 → 关闭 ChatGPT → **合并写入**（只动 model / model_provider / model_catalog_json / [model_providers.deepseek] / [desktop].enabled-reasoning-efforts）→ 回读校验，失败自动回滚 → 同步最近使用列表 → 重新拉起。换 Key 与换模型的完整流程（预检、备份、回滚、对调、还原边界）见 [`docs/codex-switch.md`](docs/codex-switch.md)；模型列表/档位/端点的解析规则见 [`docs/codex-model-endpoint.md`](docs/codex-model-endpoint.md)。开关在 `main.rs` 的 `ENABLE_CODEX_MODEL`（当前 `true`），实现在 `src/codex_model.rs`。
+- **跨平台边界**: 主路径是 Windows；macOS 有独立分支（`.command` 启动、Unix socket 单实例、`open` 打开网址、菜单栏常驻及 Codex 进程控制代码），Linux 只有 `sh` 启动分支。macOS 的 Codex 进程控制未做真机验收；Finder 右键只在 Windows 提供。非 Windows 目标漏写 `#[cfg]` 只有做目标平台 typecheck 才发现，方法见 [`docs/macos-compat.md`](docs/macos-compat.md)。
+- **Codex Key 与认证**: 按端点管理多把 Key，保存在应用加密配置与 `codex-endpoints/<名称>.json.enc` 中。ACC 切换时写入 `auth.json`（`requires_openai_auth = true`）并回读校验；非 ACC 端点直接写入 `[model_providers.<id>].experimental_bearer_token`。不使用系统凭据库或外部助手命令。细节见 [`docs/codex-switch.md`](docs/codex-switch.md)。
+- **Codex 端点切换**: 任意端点可直接选择并启动。切换前加密快照，关闭 ChatGPT 后写入恢复记录并合并更新 `config.toml` 与所选会话（ACC 同时更新 `auth.json`），失败自动回滚并重新拉起。非 ACC 目录生成 Codex 格式 JSON 并把模型档位并入 `[desktop].enabled-reasoning-efforts`，切回 ACC 时移除该键恢复桌面默认。完整规则见 [`docs/codex-switch.md`](docs/codex-switch.md) 与 [`docs/codex-model-endpoint.md`](docs/codex-model-endpoint.md)，实现在 `src/codex_model.rs`。

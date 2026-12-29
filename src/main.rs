@@ -27,6 +27,7 @@ extern "system" {
     fn FindWindowW(class: *const u16, title: *const u16) -> isize;
     fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
     fn CreateMutexW(attrs: *const u8, owner: i32, name: *const u16) -> isize;
     fn GetLastError() -> u32;
 }
@@ -46,6 +47,8 @@ extern "system" {
 const SW_HIDE: i32 = 0;
 #[cfg(windows)]
 const SW_SHOW: i32 = 5;
+#[cfg(windows)]
+const WM_CLOSE: u32 = 0x0010;
 #[cfg(windows)]
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
@@ -130,27 +133,28 @@ fn main() -> eframe::Result {
 
 #[derive(Clone, PartialEq)]
 enum CodexConfirm {
-    Switch,
-    Restart,
-    Restore,
-    Model(codex_model::ModelKind),
-    /// 还原到某一次「换模型」之前的配置
-    ModelRestore(String),
+    Model {
+        target: codex_model::SwitchTarget,
+        config_path: String,
+        ids: Vec<String>,
+        outside_filter: usize,
+        key_id: Option<String>,
+    },
+    ModelRecover(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum AppTab {
     ConfigManager,
     Keychain,
-    Codex,
     CodexModel,
 }
 
 /// 「Codex 换模型」页签开关。
 ///
-/// 现在的实现已改为**合并写入**：只改 model / model_provider / model_catalog_json /
-/// [model_providers.deepseek]，其余配置原样保留；每次切换前会把 config.toml、models.json、
-/// auth.json 一起备份到 <程序目录>/backup/codex_model/<时间戳>/，并在页面里提供还原入口。
+    /// 现在的实现已改为**合并写入**：只改 model / model_provider / model_catalog_json /
+    /// [model_providers.deepseek]，其余配置原样保留；每次切换前会把 config.toml、models.json、
+    /// auth.json 一起备份到 <程序目录>/backup/codex_model/<时间戳>/，用于失败回滚。
 const ENABLE_CODEX_MODEL: bool = true;
 
 struct LauncherApp {
@@ -174,7 +178,7 @@ struct LauncherApp {
     #[cfg(any(windows, target_os = "macos"))]
     tray_quit:      Arc<AtomicBool>,
     #[cfg(any(windows, target_os = "macos"))]
-    tray_switch_tab: Arc<AtomicU8>,  // 0=无, 1=密码助手, 2=换 Key, 3=换模型
+    tray_switch_tab: Arc<AtomicU8>,  // 0=无, 1=密码助手, 3=Codex 模型
     // 密码助手
     keychain_mgr:       keychain::KeychainManager,
     kc_selected_id:     String,
@@ -202,48 +206,50 @@ struct LauncherApp {
     import_password:    String,
     import_error:       String,
     pending_import:     Option<VaultTransferPackage>,
-    // Codex 换 Key
-    codex_running:          bool,
-    codex_rx:               Option<std::sync::mpsc::Receiver<codex::Event>>,
-    codex_log:              Vec<String>,
     codex_keys_visible:     bool,
-    codex_auto_loaded:      bool,
-    codex_current_key:      String,
-    codex_current_key_err:  String,
     codex_confirm:          Option<CodexConfirm>,
-    codex_history_input:    String,
-    codex_history_source_input: String,
-    codex_history_revealed: HashSet<String>,
-    codex_history_edit:     Option<CodexHistoryEdit>,
     // Codex 换模型
     codex_model_running:     bool,
     codex_model_rx:          Option<std::sync::mpsc::Receiver<codex_model::Event>>,
+    codex_applied_key:       Option<(String, String)>,
+    codex_running_target:    Option<codex_model::SwitchTarget>,
     codex_model_log:         Vec<String>,
     codex_model_auto_loaded: bool,
-    codex_deepseek_key:        String,
-    codex_deepseek_key_visible: bool,
-    codex_deepseek_key_loaded: bool,
     codex_model_current:     String,
     codex_model_current_err: String,
-    codex_model_templates:   Vec<codex_model::TemplateInfo>,
+    codex_endpoints: Vec<codex_model::Endpoint>,
+    codex_endpoint_draft: Option<codex_model::SwitchTarget>,
+    codex_acc_catalog: Option<Vec<codex_model::CatalogModel>>,
+    codex_remote_catalog: Option<(String, String, Vec<codex_model::CatalogModel>)>,
+    codex_remote_catalog_attempted: Option<(String, String)>,
+    codex_remote_catalog_rx: Option<std::sync::mpsc::Receiver<Result<(String, String, Vec<codex_model::CatalogModel>), String>>>,
+    codex_remote_catalog_loading: bool,
+    codex_key_choices: std::collections::BTreeMap<String, String>,
+    codex_key_provider: String,
+    codex_key_label: String,
+    codex_key_rename_id: String,
+    codex_key_rename: String,
+    codex_key_input: String,
+    codex_new_provider: String,
+    codex_new_provider_url: String,
+    codex_add_endpoint_open: bool,
+    codex_endpoint_effort_text: String,
+    codex_model_effort_edit_model: String,
+    codex_model_effort_edit_text: String,
+    codex_session_path: std::path::PathBuf,
+    codex_session_options: codex_threads::SessionOptions,
+    codex_session_results: codex_threads::SessionPage,
+    codex_session_error: String,
     /// 已缓存的切换前快照列表（避免每帧读目录与 meta.json）
     codex_model_snapshots:   Vec<codex_model::Snapshot>,
-    /// 当前配置已处于哪个端点（用于禁用重复切换；None = 都不是）
-    codex_model_active:      Option<codex_model::ModelKind>,
-    /// 与当前端点不一致、可随下次切换一并迁移的旧会话
-    codex_thread_candidates: Vec<codex_threads::ThreadEntry>,
     /// 用户勾选要迁移的会话 id
     codex_thread_selected:   std::collections::HashSet<String>,
     /// provider 过滤器（空 = 全部）
     codex_thread_filter:     String,
     /// 按工程/标题搜索
     codex_thread_query:      String,
-    /// 迁移目标端点（None = 自动取当前端点的另一端）
-    codex_thread_target:     Option<codex_model::ModelKind>,
     /// 工程过滤（空 = 全部）
     codex_thread_project:    String,
-    /// 列表分页（每页 10 行）
-    codex_thread_page:       usize,
 }
 
 impl Drop for LauncherApp {
@@ -253,10 +259,7 @@ impl Drop for LauncherApp {
         self.export_password.zeroize();
         self.export_password_confirm.zeroize();
         self.import_password.zeroize();
-        self.codex_deepseek_key.zeroize();
-        self.codex_current_key.zeroize();
-        self.codex_history_input.zeroize();
-        self.codex_history_source_input.zeroize();
+        self.codex_key_input.zeroize();
         self.config_mgr.data.global.codex_old_key.zeroize();
         self.config_mgr.data.global.codex_new_key.zeroize();
         self.config_mgr.data.global.codex_deepseek_key.zeroize();
@@ -284,9 +287,6 @@ impl Drop for LauncherApp {
                 name.zeroize();
                 value.zeroize();
             }
-        }
-        if let Some(edit) = &mut self.codex_history_edit {
-            edit.key.zeroize();
         }
         if let Some(bundle) = &mut self.pending_import {
             bundle.config_json.zeroize();
@@ -322,12 +322,6 @@ struct KcEditForm {
 const KEYCHAIN_SEPARATOR_MARKER: &str = "\u{0}keychain_separator";
 
 /// Key 记录列表的「来源/备注」行内编辑状态
-#[derive(Clone, Default)]
-struct CodexHistoryEdit {
-    key:    String,
-    source: String,
-}
-
 #[derive(serde::Serialize, serde::Deserialize)]
 struct VaultTransferPackage {
     format_version: u32,
@@ -362,7 +356,7 @@ impl LauncherApp {
         let plain_data_exists = data_paths.iter().any(|path| {
             path.is_file() && !secure_store::file_is_encrypted(path).unwrap_or(false)
         });
-        let template = codex_model::app_template_path(codex_model::ModelKind::Deepseek);
+        let template = codex_model::app_template_path();
         let legacy_template_secret = std::fs::read_to_string(&template)
             .ok()
             .and_then(|text| codex_model::parse_token(&text))
@@ -463,37 +457,47 @@ impl LauncherApp {
             import_password:    String::new(),
             import_error:       String::new(),
             pending_import:     None,
-            codex_running:         false,
-            codex_rx:              None,
-            codex_log:             Vec::new(),
             codex_keys_visible:    false,
-            codex_auto_loaded:     false,
-            codex_current_key:     String::new(),
-            codex_current_key_err: String::new(),
             codex_confirm:         None,
-            codex_history_input:   String::new(),
-            codex_history_source_input: String::new(),
-            codex_history_revealed: HashSet::new(),
-            codex_history_edit:    None,
             codex_model_running:     false,
             codex_model_rx:          None,
+            codex_applied_key:       None,
+            codex_running_target:    None,
             codex_model_log:         Vec::new(),
             codex_model_auto_loaded: false,
-            codex_deepseek_key:        String::new(),
-            codex_deepseek_key_visible: false,
-            codex_deepseek_key_loaded: false,
             codex_model_current:     String::new(),
             codex_model_current_err: String::new(),
-            codex_model_templates:   Vec::new(),
+            codex_endpoints: Vec::new(),
+            codex_endpoint_draft: None,
+            codex_acc_catalog: None,
+            codex_remote_catalog: None,
+            codex_remote_catalog_attempted: None,
+            codex_remote_catalog_rx: None,
+            codex_remote_catalog_loading: false,
+            codex_key_choices: Default::default(),
+            codex_key_provider: String::new(),
+            codex_key_label: String::new(),
+            codex_key_rename_id: String::new(),
+            codex_key_rename: String::new(),
+            codex_key_input: String::new(),
+            codex_new_provider: String::new(),
+            codex_new_provider_url: String::new(),
+            codex_add_endpoint_open: false,
+            codex_endpoint_effort_text: String::new(),
+            codex_model_effort_edit_model: String::new(),
+            codex_model_effort_edit_text: String::new(),
+            codex_session_path: std::path::PathBuf::new(),
+            codex_session_options: Default::default(),
+            codex_session_results: Default::default(),
+            codex_session_error: String::new(),
             codex_model_snapshots:   Vec::new(),
-            codex_model_active:      None,
-            codex_thread_candidates: Vec::new(),
+
+
             codex_thread_selected:   std::collections::HashSet::new(),
             codex_thread_filter:     String::new(),
             codex_thread_query:      String::new(),
-            codex_thread_target:     None,
             codex_thread_project:    String::new(),
-            codex_thread_page:       0,
+
         }
     }
 }
@@ -831,33 +835,35 @@ impl LauncherApp {
                 value.zeroize();
             }
         }
-        if let Some(edit) = &mut self.codex_history_edit {
-            edit.key.zeroize();
-        }
         self.form = None;
         self.kc_edit_form = None;
-        self.codex_history_edit = None;
-        self.codex_deepseek_key.zeroize();
-        self.codex_current_key.zeroize();
-        self.codex_history_input.zeroize();
-        self.codex_history_source_input.zeroize();
         self.export_password.zeroize();
         self.export_password_confirm.zeroize();
         self.import_password.zeroize();
         self.pending_import = None;
         self.export_path = None;
         self.import_path = None;
-        self.codex_log.clear();
         self.codex_model_log.clear();
-        self.codex_deepseek_key_loaded = false;
-        self.codex_auto_loaded = false;
+        self.codex_applied_key = None;
+        self.codex_running_target = None;
         self.codex_model_auto_loaded = false;
+        self.codex_confirm = None;
+        self.codex_remote_catalog = None;
+        self.codex_remote_catalog_attempted = None;
+        self.codex_remote_catalog_rx = None;
+        self.codex_remote_catalog_loading = false;
         self.codex_keys_visible = false;
-        self.codex_history_revealed.clear();
-        self.codex_current_key_err.clear();
         self.codex_model_current.clear();
         self.codex_model_current_err.clear();
-        self.codex_model_templates.clear();
+        self.codex_endpoints.clear();
+        self.codex_endpoint_draft = None;
+        self.codex_acc_catalog = None;
+        self.codex_key_choices.clear();
+        self.codex_key_input.zeroize();
+        self.codex_session_path.clear();
+        self.codex_session_options = Default::default();
+        self.codex_session_results = Default::default();
+        self.codex_thread_selected.clear();
         self.kc_visible_fields.clear();
         self.selected_id.clear();
         self.kc_selected_id.clear();
@@ -911,7 +917,7 @@ impl LauncherApp {
             }
         }
 
-        let app_template_path = codex_model::app_template_path(codex_model::ModelKind::Deepseek);
+        let app_template_path = codex_model::app_template_path();
         let app_template_backup = app_template_path.with_extension("toml.bak");
         let legacy_deepseek_token = [
             app_template_path.clone(),
@@ -933,9 +939,7 @@ impl LauncherApp {
                     return;
                 }
             }
-            if let Err(error) = codex_model::remove_template_token(
-                codex_model::ModelKind::Deepseek,
-            ) {
+            if let Err(error) = codex_model::remove_template_token() {
                 self.vault_error = format!("清理模型模板里的旧明文 Token 失败：{error}");
                 return;
             }
@@ -971,6 +975,7 @@ impl LauncherApp {
             &config_mgr.data.global.backup_directory,
         );
 
+        let endpoint_warning_count = config_mgr.endpoint_load_warnings.len();
         self.config_mgr = config_mgr;
         self.keychain_mgr = keychain_mgr;
         self.selected_id = selected_id;
@@ -984,11 +989,14 @@ impl LauncherApp {
         self.vault_password.zeroize();
         self.vault_password_confirm.zeroize();
         self.vault_error.clear();
-        self.status = if retention_warnings.is_empty() {
+        self.status = if endpoint_warning_count > 0 {
+            format!("⚠ 已解锁，但有 {endpoint_warning_count} 个端点配置文件损坏，已回退使用主配置中的副本")
+        } else if retention_warnings.is_empty() {
             "加密数据已解锁".into()
         } else {
             format!("加密数据已解锁，但有 {} 项旧备份未能清理", retention_warnings.len())
         };
+        self.import_codex_provider_keys();
     }
 
     fn backup_legacy_data(&mut self, key: &secure_store::VaultKey) -> Result<(), String> {
@@ -1003,7 +1011,7 @@ impl LauncherApp {
             config_path.to_path_buf(),
             std::path::PathBuf::from(&self.keychain_mgr.config_path),
         ];
-        let template = codex_model::app_template_path(codex_model::ModelKind::Deepseek);
+        let template = codex_model::app_template_path();
         if template.is_file() {
             sources.push(template.with_extension("toml.bak"));
             sources.push(template);
@@ -1440,20 +1448,28 @@ impl LauncherApp {
 
         self.config_mgr.data = imported_config;
         self.keychain_mgr.data = imported_keychain;
+        let endpoint_sync_warning = self.config_mgr.sync_endpoint_files().err();
         self.selected_id = self.config_mgr.data.global.default_config.clone();
         self.form = self.config_mgr.find_config(&self.selected_id)
             .cloned()
             .map(|config| cfg_to_form(&config, &self.config_mgr.data.global.last_directory));
         self.kc_selected_id.clear();
         self.kc_edit_form = None;
-        self.codex_deepseek_key = self.config_mgr.data.global.codex_deepseek_key.clone();
-        self.codex_deepseek_key_loaded = true;
+        self.codex_key_choices.clear();
+        self.codex_endpoint_draft = None;
+        self.codex_remote_catalog = None;
+        self.codex_remote_catalog_attempted = None;
+        self.codex_remote_catalog_rx = None;
+        self.codex_remote_catalog_loading = false;
         self.codex_model_auto_loaded = false;
-        self.codex_auto_loaded = false;
-        self.codex_refresh_current();
-        self.refresh_codex_model_templates();
-        self.refresh_codex_model_snapshots();
-        self.status = format!("✅ 导入完成，本机数据已备份。{}", backup_message);
+        self.refresh_codex_model_data();
+        self.status = match endpoint_sync_warning {
+            Some(error) => format!(
+                "✅ 导入完成，本机数据已备份。{}（端点配置文件同步失败：{error}）",
+                backup_message
+            ),
+            None => format!("✅ 导入完成，本机数据已备份。{}", backup_message),
+        };
         self.clear_import_dialog();
     }
 
@@ -1996,605 +2012,272 @@ impl LauncherApp {
         }
     }
 
-    // ── Codex 换 Key UI ──────────────────────────────────────────────────────
+    // ── Codex Key 状态与历史入口 ────────────────────────────────────────────
 
-    fn ui_codex(&mut self, ctx: &egui::Context) {
-        if !self.codex_auto_loaded {
-            self.codex_auto_loaded = true;
-            // 读 auth.json，并把「当前 key」对齐到真实值（含上次对调未落盘的修复）
-            self.codex_refresh_current();
+    fn import_codex_provider_keys(&mut self) {
+        let global = &self.config_mgr.data.global;
+        if global.codex_provider_keys_migrated || self.config_mgr.vault_key().is_err() {
+            return;
+        }
+        let acc = codex::read_current_key(&global.codex_auth_path).ok();
+        let path = codex_model::resolve_config_path(&global.codex_config_path);
+        let deepseek = codex_model::read_legacy_deepseek_key(&path);
+        self.config_mgr.data.global.import_codex_keys(acc.as_ref().map(|key| key.as_str()), deepseek.as_ref().map(|key| key.as_str()));
+        codex_model::capture_provider_addresses(&path, &mut self.config_mgr.data.global);
+        if let Err(error) = self.config_mgr.save() {
+            self.config_mgr.data.global.codex_provider_keys_migrated = false;
+            self.status = format!("保存旧 Key 导入结果失败：{error}");
+        }
+    }
+
+    fn codex_key_selection(&self, provider: &str) -> Option<&str> {
+        let stored = self.config_mgr.data.global.codex_provider_keys.get(provider)?;
+        let selected = self.codex_key_choices.get(provider).unwrap_or(&stored.selected);
+        stored.keys.contains_key(selected).then_some(selected.as_str())
+    }
+
+    fn codex_active_key_id(&self, provider: &str) -> Option<String> {
+        let config_path = codex_model::resolve_config_path(
+            &self.config_mgr.data.global.codex_config_path,
+        );
+        if !codex_model::current_provider(&config_path).eq_ignore_ascii_case(provider) {
+            return None;
         }
 
-        let mut do_read = false;
-        let mut do_save = false;
-        let mut do_restart = false;
-        let mut do_switch = false;
-        let mut do_restore = false;
-        let mut do_add_history = false;
-        let mut fill_new: Option<usize> = None;
-        let mut delete_history: Option<usize> = None;
-        let mut start_source_edit: Option<usize> = None;
-        let mut save_source: Option<usize> = None;
-        let mut cancel_source_edit = false;
+        let active_key = if provider == "acc" {
+            codex::read_current_key(&self.config_mgr.data.global.codex_auth_path).ok()
+        } else {
+            codex_model::read_active_provider_token(&config_path, provider).or_else(|| {
+                (provider == "deepseek")
+                    .then(|| codex_model::read_legacy_deepseek_key(&config_path))
+                    .flatten()
+            })
+        }?;
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.add_space(ui_theme::SPACE_2);
-                ui_theme::hint(
-                    ui,
-                    "关闭 ChatGPT → 替换 auth.json 中的 OPENAI_API_KEY → 重新拉起；成功后「当前 key / 替换为」自动对调，再点一次即可换回。",
-                );
-                ui.add_space(ui_theme::SPACE_4);
+        self.config_mgr.data.global.codex_provider_keys.get(provider)?
+            .keys.iter()
+            .find(|(_, entry)| entry.key == active_key.as_str())
+            .map(|(id, _)| id.clone())
+    }
 
-                // ── 当前状态：只读，始终来自 auth.json ──
-                ui_theme::card(ui, |ui| {
-                ui_theme::section_title(ui, "当前 Key");
-                ui.horizontal(|ui| {
-                    ui.label("当前值：");
-                    if !self.codex_current_key.is_empty() {
-                        let key = self.codex_current_key.clone();
-                        let shown = if self.codex_keys_visible {
-                            key.clone()
-                        } else {
-                            codex::mask_key(&key)
-                        };
-                        ui.label(egui::RichText::new(shown).monospace());
-                        if ui.small_button("📋").on_hover_text("复制当前 key").clicked() {
-                            ui.output_mut(|o| o.copied_text = key);
-                        }
-                        let eye = if self.codex_keys_visible { "🙈" } else { "👁" };
-                        if ui
-                            .small_button(eye)
-                            .on_hover_text("显示/隐藏")
-                            .clicked()
-                        {
-                            self.codex_keys_visible = !self.codex_keys_visible;
-                        }
-                        let auth_path = codex::resolve_auth_path(
-                            &self.config_mgr.data.global.codex_auth_path,
-                        );
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "（只读，来自 {}）",
-                                auth_path.display()
-                            ))
-                            .small()
-                            .weak(),
-                        );
-                    } else if !self.codex_current_key_err.is_empty() {
-                        ui.label(
-                            egui::RichText::new(self.codex_current_key_err.as_str())
-                                .small()
-                                .weak(),
-                        );
-                    } else {
-                        ui.label(egui::RichText::new("（未读取）").weak());
-                    }
-                    if ui
-                        .button("🔄 读取")
-                        .on_hover_text("重新从 auth.json 读取当前 key")
-                        .clicked()
-                    {
-                        do_read = true;
-                    }
-                });
-                });
-                ui.add_space(ui_theme::SPACE_4);
-
-                // ── key 配置 ──
-                ui_theme::card(ui, |ui| {
-                ui_theme::section_title(ui, "替换为");
-                ui.add_enabled_ui(!self.codex_running, |ui| {
-                    egui::Grid::new("codex_keys")
-                        .num_columns(2)
-                        .spacing([8.0, 6.0])
-                        .min_col_width(60.0)
-                        .show(ui, |ui| {
-                            ui.label("替换为 key:");
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let new = self.config_mgr.data.global.codex_new_key.clone();
-                                    if ui.small_button("📋").on_hover_text("复制「替换为」的 key").clicked() {
-                                        ui.output_mut(|o| o.copied_text = new);
-                                    }
-                                    let eye = if self.codex_keys_visible { "🙈" } else { "👁" };
-                                    if ui
-                                        .small_button(eye)
-                                        .on_hover_text("显示/隐藏")
-                                        .clicked()
-                                    {
-                                        self.codex_keys_visible = !self.codex_keys_visible;
-                                    }
-                                    let resp = ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut self.config_mgr.data.global.codex_new_key,
-                                        )
-                                        .password(!self.codex_keys_visible)
-                                        .hint_text("要写入 auth.json 的新 key")
-                                        .desired_width(ui.available_width()),
-                                    );
-                                    if resp.changed() {
-                                        let _ = self.config_mgr.save();
-                                    }
-                                },
-                            );
-                            ui.end_row();
-                        });
-
-                    ui.add_space(6.0);
-                    egui::CollapsingHeader::new(
-                        "Key 记录列表（只存本机 launcher_config.json，仅用于查看/复制/填入「替换为 key」，不改 auth.json）",
-                    )
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.codex_history_input)
-                                        .hint_text("粘贴要记录的 key")
-                                        .desired_width(220.0),
-                                );
-                                ui.add(
-                                    egui::TextEdit::singleline(
-                                        &mut self.codex_history_source_input,
-                                    )
-                                    .hint_text("来源/备注（可选）")
-                                    .desired_width(140.0),
-                                );
-                                if ui
-                                    .button("➕ 添加")
-                                    .on_hover_text("只加进下面的记录列表，不会写入 auth.json")
-                                    .clicked()
-                                {
-                                    do_add_history = true;
-                                }
-                            });
-
-                            ui.add_space(4.0);
-                            let history =
-                                self.config_mgr.data.global.codex_key_history.clone();
-                            if history.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "（暂无记录，可粘贴 key 后点「➕ 添加」）",
-                                    )
-                                    .size(12.0)
-                                    .weak(),
-                                );
+    fn ui_codex_key_choice(&mut self, ui: &mut egui::Ui, provider: &str) {
+        let mut choice = self.codex_key_selection(provider).unwrap_or_default().to_owned();
+        let active_key_id = self.codex_active_key_id(provider);
+        let config_path = codex_model::resolve_config_path(
+            &self.config_mgr.data.global.codex_config_path,
+        );
+        let provider_is_active = codex_model::current_provider(&config_path).eq_ignore_ascii_case(provider);
+        let global = &self.config_mgr.data.global;
+        if let Some(stored) = global.codex_provider_keys.get(provider).filter(|stored| !stored.keys.is_empty()) {
+            let deletable = active_key_id.as_deref() != Some(choice.as_str());
+            let mut delete_clicked = false;
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt(("codex_provider_key", provider))
+                    .selected_text(stored.keys.get(&choice).map_or("请选择 Key", |entry| entry.source.as_str()))
+                    .show_ui(ui, |ui| {
+                        for (id, entry) in &stored.keys {
+                            let label = if active_key_id.as_deref() == Some(id.as_str()) {
+                                format!("{}（当前使用）", entry.source)
                             } else {
-                                egui::ScrollArea::vertical()
-                                    .max_height(150.0)
-                                    .show(ui, |ui| {
-                                        for (i, entry) in history.iter().enumerate() {
-                                            let revealed = self
-                                                .codex_history_revealed
-                                                .contains(&entry.key);
-                                            let editing = self
-                                                .codex_history_edit
-                                                .as_ref()
-                                                .map_or(false, |e| e.key == entry.key);
-                                            ui.horizontal(|ui| {
-                                                let shown = if revealed {
-                                                    entry.key.clone()
-                                                } else {
-                                                    codex::mask_key(&entry.key)
-                                                };
-                                                ui.label(
-                                                    egui::RichText::new(shown).monospace(),
-                                                );
-
-                                                if editing {
-                                                    if let Some(edit) =
-                                                        self.codex_history_edit.as_mut()
-                                                    {
-                                                        let resp = ui.add(
-                                                            egui::TextEdit::singleline(
-                                                                &mut edit.source,
-                                                            )
-                                                            .hint_text("来源/备注")
-                                                            .desired_width(150.0),
-                                                        );
-                                                        if ui.small_button("保存").clicked()
-                                                            || (resp.lost_focus()
-                                                                && ui.input(|i| {
-                                                                    i.key_pressed(
-                                                                        egui::Key::Enter,
-                                                                    )
-                                                                }))
-                                                        {
-                                                            save_source = Some(i);
-                                                        }
-                                                        if ui.small_button("取消").clicked() {
-                                                            cancel_source_edit = true;
-                                                        }
-                                                    }
-                                                } else {
-                                                    let source_text = if entry.source.is_empty()
-                                                    {
-                                                        "来源：未填写".to_string()
-                                                    } else {
-                                                        format!("来源：{}", entry.source)
-                                                    };
-                                                    ui.label(
-                                                        egui::RichText::new(source_text)
-                                                            .size(12.0)
-                                                            .weak(),
-                                                    );
-                                                    if ui
-                                                        .small_button("编辑")
-                                                        .on_hover_text("编辑来源/备注")
-                                                        .clicked()
-                                                    {
-                                                        start_source_edit = Some(i);
-                                                    }
-                                                }
-
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        if ui
-                                                            .small_button("🗑")
-                                                            .on_hover_text("从记录列表中删除")
-                                                            .clicked()
-                                                        {
-                                                            delete_history = Some(i);
-                                                        }
-                                                        if ui
-                                                            .small_button("📋")
-                                                            .on_hover_text("复制完整 key")
-                                                            .clicked()
-                                                        {
-                                                            ui.output_mut(|o| {
-                                                                o.copied_text = entry.key.clone()
-                                                            });
-                                                        }
-                                                        let eye =
-                                                            if revealed { "🙈" } else { "👁" };
-                                                        if ui
-                                                            .small_button(eye)
-                                                            .on_hover_text("显示/隐藏")
-                                                            .clicked()
-                                                        {
-                                                            if revealed {
-                                                                self.codex_history_revealed
-                                                                    .remove(&entry.key);
-                                                            } else {
-                                                                self.codex_history_revealed
-                                                                    .insert(entry.key.clone());
-                                                            }
-                                                        }
-                                                        if ui
-                                                            .small_button("→替换")
-                                                            .on_hover_text("填入「替换为 key」输入框，不写 auth.json")
-                                                            .clicked()
-                                                        {
-                                                            fill_new = Some(i);
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                        }
-                                    });
-                            }
-                        });
-                });
-                });
-
-                ui.add_space(ui_theme::SPACE_4);
-
-                let can_start = !self.codex_running
-                    && !self.codex_model_running
-                    && self.codex_confirm.is_none();
-                // 读不到当前 key（文件损坏/缺字段/无权限）时不允许执行，避免白关一次 ChatGPT
-                let can_switch =
-                    can_start && self.codex_current_key_err.is_empty() && !self.codex_current_key.is_empty();
-                ui_theme::card(ui, |ui| {
-                ui_theme::section_title(ui, "操作");
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("💾 保存配置")
-                        .on_hover_text("立即写入 launcher_config.json（修改时已自动保存）")
-                        .clicked()
-                    {
-                        do_save = true;
-                    }
-                    let restart_btn = egui::Button::new("🔄 仅重启 ChatGPT");
-                    if ui
-                        .add_enabled(can_start, restart_btn)
-                        .on_hover_text("只关闭并重新拉起 ChatGPT，不修改 auth.json、不换 key")
-                        .clicked()
-                    {
-                        do_restart = true;
-                    }
-                    let run_btn = egui::Button::new(
-                        egui::RichText::new("🚀 关闭 ChatGPT → 替换 auth.json → 重启").strong(),
-                    );
-                    let run_resp = ui.add_enabled(can_switch, run_btn);
-                    let tip = if !self.codex_current_key_err.is_empty() {
-                        format!(
-                            "auth.json 读取失败，先修复后再换：{}",
-                            self.codex_current_key_err
-                        )
-                    } else {
-                        "真正把 ~/.codex/auth.json 里的 OPENAI_API_KEY 改成「替换为」的 key"
-                            .to_string()
-                    };
-                    if run_resp.on_hover_text(tip).clicked() {
-                        do_switch = true;
-                    }
-                    if self.codex_running {
-                        ui.add(egui::Spinner::new());
-                        ui.label("执行中…");
-                    }
-                });
-                ui_theme::hint(
-                    ui,
-                    "「仅重启」只关闭并拉起 ChatGPT，不改任何文件；「替换 auth.json」会先备份、写入并回读校验。",
-                );
-                });
-                ui.add_space(ui_theme::SPACE_4);
-
-                // 备份恢复
-                let backup_dir = self.codex_backup_dir();
-                let backups = codex::list_backups(&backup_dir);
-                egui::CollapsingHeader::new(format!("备份与还原（{} 个备份）", backups.len()))
-                    .default_open(false)
-                    .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let restore_btn = egui::Button::new("↩ 恢复最近的备份");
-                    let restore_tip = if backups.is_empty() {
-                        format!("{} 里还没有 auth.json 备份", backup_dir.display())
-                    } else {
-                        format!(
-                            "用最近一次备份覆盖 auth.json：\n{}",
-                            backups.last().unwrap().display()
-                        )
-                    };
-                    if ui
-                        .add_enabled(can_start && !backups.is_empty(), restore_btn)
-                        .on_hover_text(restore_tip)
-                        .clicked()
-                    {
-                        do_restore = true;
-                    }
-                    ui.label(
-                        egui::RichText::new(format!("{} 个备份", backups.len()))
-                            .size(12.0)
-                            .weak(),
-                    );
-                });
+                                entry.source.clone()
+                            };
+                            ui.selectable_value(&mut choice, id.clone(), label);
+                        }
                     });
-
-                egui::CollapsingHeader::new("执行日志")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .max_height(220.0)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                if self.codex_log.is_empty() {
-                                    ui.label(egui::RichText::new("（尚未执行）").weak());
-                                }
-                                for line in &self.codex_log {
-                                    ui.label(egui::RichText::new(line).monospace().small());
-                                }
-                            });
-                    });
-
-                egui::CollapsingHeader::new("高级设置")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                    egui::Grid::new("codex_advanced")
-                        .num_columns(2)
-                        .spacing([8.0, 6.0])
-                        .min_col_width(60.0)
-                        .show(ui, |ui| {
-                            ui.label("auth.json:");
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut self.config_mgr.data.global.codex_auth_path,
-                                )
-                                .hint_text("留空 = 用户目录\\.codex\\auth.json")
-                                .desired_width(f32::INFINITY),
-                            );
-                            if resp.changed() {
-                                let _ = self.config_mgr.save();
-                            }
-                            ui.end_row();
-
-                            ui.label("进程名:");
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut self.config_mgr.data.global.codex_process_name,
-                                )
-                                .hint_text("留空 = ChatGPT.exe")
-                                .desired_width(f32::INFINITY),
-                            );
-                            if resp.changed() {
-                                let _ = self.config_mgr.save();
-                            }
-                            ui.end_row();
-
-                            ui.label("启动入口:");
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut self.config_mgr.data.global.codex_app_id,
-                                )
-                                .hint_text("留空 = OpenAI.Codex_2p2nqsd0c76g0!App")
-                                .desired_width(f32::INFINITY),
-                            );
-                            if resp.changed() {
-                                let _ = self.config_mgr.save();
-                            }
-                            ui.end_row();
-                        });
-                    ui.label(
-                        egui::RichText::new("启动入口可填 MSIX 的 AppID，或 ChatGPT.exe 的完整路径")
-                            .size(12.0)
-                            .weak(),
-                    );
-                    });
+                delete_clicked = ui.add_enabled(deletable, egui::Button::new("删除所选 Key"))
+                    .on_hover_text("当前正在使用的 Key 需先切换到另一把后才能删除")
+                    .clicked();
             });
+            if let Some(id) = active_key_id.as_ref() {
+                if let Some(entry) = stored.keys.get(id) {
+                    ui.label(egui::RichText::new(format!("当前实际使用：{}", entry.source)).strong());
+                }
+            } else if !provider_is_active {
+                ui.label(egui::RichText::new("此端点当前未生效").weak());
+            } else {
+                ui.label(egui::RichText::new("当前实际使用：未匹配到已保存的 Key").weak());
+            }
+            if self.codex_key_selection(provider) != Some(choice.as_str()) {
+                self.codex_key_choices.insert(provider.into(), choice.clone());
+            }
+            if delete_clicked {
+                let before = self.config_mgr.data.global.codex_provider_keys.get(provider).cloned();
+                if let Some(keys) = self.config_mgr.data.global.codex_provider_keys.get_mut(provider) {
+                    keys.keys.remove(&choice);
+                    if keys.selected == choice {
+                        keys.selected = keys.keys.keys().next().cloned().unwrap_or_default();
+                    }
+                }
+                match self.config_mgr.save() {
+                    Ok(()) => {
+                        self.codex_key_choices.remove(provider);
+                    }
+                    Err(error) => {
+                        if let Some(before) = before {
+                            self.config_mgr.data.global.codex_provider_keys.insert(provider.to_owned(), before);
+                        }
+                        self.status = format!("删除 Key 失败：{error}");
+                    }
+                }
+            }
+        } else {
+            ui.label("尚未配置 Key，请在下方添加");
+        }
+    }
+
+
+    fn add_codex_provider_key(&mut self, provider: &str) {
+        let key = self.codex_key_input.trim();
+        if let Err(error) = codex_model::validate_api_key(key) {
+            self.status = error;
+            return;
+        }
+        let store = &mut self.config_mgr.data.global.codex_provider_keys;
+        let before = store.get(provider).cloned();
+        let keys = store.entry(provider.to_owned()).or_default();
+        let name = self.codex_key_label.trim();
+        let name = if name.is_empty() {
+            let mut index = keys.keys.len() + 1;
+            while keys.keys.values().any(|entry| entry.source == format!("Key {index}")) {
+                index += 1;
+            }
+            format!("Key {index}")
+        } else { name.into() };
+        let chosen = keys.add(name, key.to_owned());
+        if let Err(error) = self.config_mgr.save() {
+            let store = &mut self.config_mgr.data.global.codex_provider_keys;
+            if let Some(before) = before {
+                store.insert(provider.into(), before);
+            } else {
+                store.remove(provider);
+            }
+            self.status = format!("保存 Key 失败：{error}");
+            return;
+        }
+        self.codex_key_choices.insert(provider.into(), chosen);
+        self.codex_key_input.zeroize();
+        self.codex_key_label.clear();
+    }
+
+    fn ui_codex_model_key_controls(&mut self, ui: &mut egui::Ui, provider: &str) {
+        if self.codex_key_provider != provider {
+            self.codex_key_input.zeroize();
+            self.codex_key_label.clear();
+            self.codex_key_provider = provider.to_owned();
+        }
+
+        ui_theme::section_title(ui, "端点 Key");
+        self.ui_codex_key_choice(ui, provider);
+        let selected = self.codex_key_selection(provider).map(str::to_owned);
+        if self.codex_key_rename_id != selected.as_deref().unwrap_or_default() {
+            self.codex_key_rename_id = selected.clone().unwrap_or_default();
+            self.codex_key_rename = selected.as_ref().and_then(|id| {
+                self.config_mgr.data.global.codex_provider_keys.get(provider)
+                    .and_then(|keys| keys.keys.get(id)).map(|entry| entry.source.clone())
+            }).unwrap_or_default();
+        }
+        if let Some(key) = selected.as_ref().and_then(|id| {
+            self.config_mgr.data.global.codex_provider_keys
+                .get(provider)
+                .and_then(|keys| keys.keys.get(id))
+                .map(|entry| zeroize::Zeroizing::new(entry.key.clone()))
+        }) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Key 值");
+                if self.codex_keys_visible {
+                    ui.label(egui::RichText::new(key.as_str()).monospace());
+                } else {
+                    ui.label(egui::RichText::new(codex::mask_key(key.as_str())).monospace());
+                }
+                let eye = if self.codex_keys_visible { "🙈" } else { "👁" };
+                if ui.small_button(eye).on_hover_text("显示/隐藏 Key").clicked() {
+                    self.codex_keys_visible = !self.codex_keys_visible;
+                }
+                if ui.small_button("复制").on_hover_text("复制所选 Key").clicked() {
+                    ui.output_mut(|output| output.copied_text = key.as_str().to_owned());
+                }
+                ui.label("Key 名称");
+                ui.add(egui::TextEdit::singleline(&mut self.codex_key_rename).desired_width(260.0));
+                if ui.button("保存名称").clicked() {
+                    if let Some(id) = selected.as_ref() {
+                        if self.codex_key_rename.trim().is_empty() {
+                            self.status = "Key 名称不能为空".into();
+                            return;
+                        }
+                        let before = self.config_mgr.data.global.codex_provider_keys.get(provider)
+                            .and_then(|keys| keys.keys.get(id)).map(|entry| entry.source.clone());
+                        if let Some(entry) = self.config_mgr.data.global.codex_provider_keys.get_mut(provider)
+                            .and_then(|keys| keys.keys.get_mut(id))
+                        {
+                            entry.source = self.codex_key_rename.trim().to_owned();
+                        }
+                        if let Err(error) = self.config_mgr.save() {
+                            if let (Some(old_name), Some(entry)) = (before, self.config_mgr.data.global.codex_provider_keys
+                                .get_mut(provider).and_then(|keys| keys.keys.get_mut(id)))
+                            {
+                                entry.source = old_name;
+                            }
+                            self.status = format!("保存 Key 名称失败：{error}");
+                        } else {
+                            self.status = "已保存 Key 名称".into();
+                        }
+                    }
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("新增 Key");
+            ui.add(egui::TextEdit::singleline(&mut self.codex_key_label).desired_width(200.0).hint_text("新 Key 名称（可选）"));
+            ui.add(egui::TextEdit::singleline(&mut self.codex_key_input).password(true).desired_width(360.0).hint_text("新 API Key"));
+            if ui.button("添加 Key").clicked() {
+                self.add_codex_provider_key(provider);
+            }
         });
 
-        if do_add_history {
-            let input = self.codex_history_input.trim().to_string();
-            let source = self.codex_history_source_input.trim().to_string();
-            if input.is_empty() {
-                self.status = "❌ 请先粘贴要记录的 key".into();
-            } else if self.add_key_history(&input, &source) {
-                self.codex_history_input.clear();
-                self.codex_history_source_input.clear();
-            }
-        }
-        if let Some(i) = fill_new {
-            if let Some(key) = self
-                .config_mgr
-                .data
-                .global
-                .codex_key_history
-                .get(i)
-                .map(|e| e.key.clone())
-            {
-                self.config_mgr.data.global.codex_new_key = key;
-                let _ = self.config_mgr.save();
-                self.status = "已把记录填入「替换为 key」".into();
-            }
-        }
-        if let Some(i) = delete_history {
-            if i < self.config_mgr.data.global.codex_key_history.len() {
-                let removed = self.config_mgr.data.global.codex_key_history.remove(i);
-                self.codex_history_revealed.remove(&removed.key);
-                if self
-                    .codex_history_edit
-                    .as_ref()
-                    .map_or(false, |e| e.key == removed.key)
-                {
-                    self.codex_history_edit = None;
-                }
-                let _ = self.config_mgr.save();
-                self.status = format!("🗑 已删除记录：{}", codex::mask_key(&removed.key));
-            }
-        }
-        if let Some(i) = start_source_edit {
-            let new_edit = self
-                .config_mgr
-                .data
-                .global
-                .codex_key_history
-                .get(i)
-                .map(|e| CodexHistoryEdit {
-                    key: e.key.clone(),
-                    source: e.source.clone(),
-                });
-            if let Some(edit) = new_edit {
-                self.codex_history_edit = Some(edit);
-            }
-        }
-        if save_source.is_some() {
-            if let Some(edit) = self.codex_history_edit.take() {
-                if let Some(entry) = self
-                    .config_mgr
-                    .data
-                    .global
-                    .codex_key_history
-                    .iter_mut()
-                    .find(|e| e.key == edit.key)
-                {
-                    entry.source = edit.source.trim().to_string();
-                }
-                let _ = self.config_mgr.save();
-                self.status = "✅ 来源/备注已保存".into();
-            }
-        }
-        if cancel_source_edit {
-            self.codex_history_edit = None;
-        }
-
-        if do_save {
-            match self.config_mgr.save() {
-                Ok(()) => {
-                    self.status = format!("✅ 配置已保存：{}", self.config_mgr.config_path)
-                }
-                Err(e) => self.status = format!("❌ 保存失败：{}", e),
-            }
-        }
-
-        if do_read {
-            self.codex_refresh_current();
-            self.status = if !self.codex_current_key_err.is_empty() {
-                format!("读取失败：{}", self.codex_current_key_err)
-            } else {
-                "已重新读取 auth.json，「当前 key」已同步到实际值".to_string()
-            };
-        }
-
-        if do_switch {
-            // 执行前再读一次，确保「当前 key」就是 auth.json 里的真实值
-            self.codex_refresh_current();
-            let old_key = self.config_mgr.data.global.codex_old_key.trim().to_string();
-            let new_key = self.config_mgr.data.global.codex_new_key.trim().to_string();
-            if old_key.is_empty() {
-                self.status = "❌ 未能从 auth.json 读到当前 key，请检查文件后点「读取」".into();
-            } else if new_key.is_empty() {
-                self.status = "❌ 请填写「替换为 key」".into();
-            } else if old_key == new_key {
-                self.status = "❌ 「替换为 key」就是当前正在使用的 key，请换成另一个".into();
-            } else {
-                self.codex_confirm = Some(CodexConfirm::Switch);
-                self.status = "等待确认：请检查 ChatGPT 是否正在思考中".into();
-            }
-        }
-
-        if do_restart {
-            self.codex_confirm = Some(CodexConfirm::Restart);
-            self.status = "等待确认：请检查 ChatGPT 是否正在思考中".into();
-        }
-
-        if do_restore {
-            self.codex_confirm = Some(CodexConfirm::Restore);
-            self.status = "等待确认：恢复最近一次 auth.json 备份".into();
-        }
     }
 
-    /// 添加一条 key 记录（去重、最新在前、最多保留 50 条），返回是否新增
-    fn add_key_history(&mut self, key: &str, source: &str) -> bool {
-        let key = key.trim().to_string();
-        let source = source.trim().to_string();
-        if key.is_empty() {
-            self.status = "❌ 要记录的 key 为空".into();
-            return false;
-        }
-        if self
-            .config_mgr
-            .data
-            .global
-            .codex_key_history
-            .iter()
-            .any(|e| e.key == key)
-        {
-            self.status = "该 key 已在记录列表中".into();
-            return false;
-        }
-        self.config_mgr
-            .data
-            .global
-            .codex_key_history
-            .insert(0, config::CodexKeyEntry { key, source });
-        self.config_mgr.data.global.codex_key_history.truncate(50);
+    fn add_codex_custom_endpoint(&mut self, target: &mut codex_model::SwitchTarget) -> bool {
+        let existing = self.codex_endpoints.iter().map(|endpoint| endpoint.provider.clone()).collect::<Vec<_>>();
+        let (id, url) = match normalize_codex_endpoint_inputs(
+            &self.codex_new_provider,
+            &self.codex_new_provider_url,
+            &existing,
+        ) {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                self.status = error;
+                return false;
+            }
+        };
+
+        let label = self.codex_new_provider.trim().to_owned();
+        let endpoint = codex_model::Endpoint { provider: id.clone(), label: label.clone() };
+        let settings = config::CodexEndpointSettings {
+            name: label,
+            base_url: url,
+            ..Default::default()
+        };
+        self.config_mgr.data.global.codex_endpoints.insert(id.clone(), settings.clone());
         match self.config_mgr.save() {
             Ok(()) => {
-                self.status = "✅ 已加入 Key 记录列表".into();
+                self.codex_endpoints.push(endpoint.clone());
+                *target = codex_model::SwitchTarget { endpoint, settings, available_efforts: None };
+                self.codex_endpoint_effort_text = target.settings.efforts.join(", ");
+                self.codex_new_provider.clear();
+                self.codex_new_provider_url.clear();
+                self.status = "已添加端点".into();
                 true
             }
-            Err(e) => {
-                self.status = format!("❌ 保存失败：{}", e);
-                true
+            Err(error) => {
+                self.config_mgr.data.global.codex_endpoints.remove(&id);
+                self.status = format!("添加端点失败：{error}");
+                false
             }
         }
     }
+
+
+    /// 添加一条 key 记录（去重、最新在前、最多保留 50 条），返回是否新增
 
     /// 执行前的确认弹窗：避免在 ChatGPT 生成回复时被直接关掉
     fn ui_codex_confirm(&mut self, ctx: &egui::Context) {
@@ -2604,25 +2287,7 @@ impl LauncherApp {
         let mut confirm = false;
         let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
-        let restore_name = codex::latest_backup(&self.codex_backup_dir())
-            .and_then(|path| {
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-            .unwrap_or_default();
-
         let kind_for_ui = kind.clone();
-        let migrate_count = match &kind_for_ui {
-            CodexConfirm::Model(m) => {
-                let target = self.codex_thread_target.unwrap_or(*m);
-                if target == *m {
-                    self.codex_thread_selected.len()
-                } else {
-                    0
-                }
-            }
-            _ => 0,
-        };
         egui::Window::new("请确认")
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .collapsible(false)
@@ -2644,44 +2309,18 @@ impl LauncherApp {
                 );
                 ui.add_space(6.0);
                 let detail = match kind {
-                    CodexConfirm::Switch => {
-                        "确认后将：关闭 ChatGPT → 备份并替换 auth.json → 重新拉起 ChatGPT → 对调「当前 key / 替换为」。"
-                            .to_string()
-                    }
-                    CodexConfirm::Restart => {
-                        "确认后将：关闭 ChatGPT → 重新拉起 ChatGPT（不修改 auth.json）。"
-                            .to_string()
-                    }
-                    CodexConfirm::Restore => format!(
-                        "确认后将：关闭 ChatGPT → 备份当前 auth.json → 用 {} 覆盖 → 重新拉起 ChatGPT。",
-                        if restore_name.is_empty() {
-                            "（没有可用备份）"
-                        } else {
-                            restore_name.as_str()
+                    CodexConfirm::Model { target, ids, outside_filter, .. } => {
+                        let mut text = format!("使用 {} / {} / {} 启动 ChatGPT。若配置需要更新，将先备份当前文件。",
+                            target.endpoint.label, target.settings.model.trim(), target.settings.effort);
+                        if !ids.is_empty() {
+                            text.push_str(&format!("\n同时检查 {} 条勾选会话，并将需要变更的会话迁移到该目标。", ids.len()));
                         }
-                    ),
-                    CodexConfirm::Model(model) => {
-                        let tail = if model.needs_template() {
-                            format!("使用模板 {}。", model.template_file())
-                        } else {
-                            "ACC 不需要模板：恢复切换前的模型名与档位。".to_string()
-                        };
-                        let migrate = if migrate_count > 0 {
-                            format!(
-                                "\n将同时迁移 {migrate_count} 条旧会话到该端点（会先备份 state_5.sqlite，只改模型与端点，不动档位）。"
-                            )
-                        } else {
-                            String::new()
-                        };
-                        format!(
-                            "确认后将：备份 config.toml / models.json / auth.json / .codex-global-state.json → 关闭 ChatGPT（会中断正在生成的回复，历史会话不受影响）→ 合并写入模型配置（其余配置原样保留）→ 重新拉起 ChatGPT。\n{}{}",
-                            tail, migrate
-                        )
+                        if *outside_filter > 0 {
+                            text.push_str(&format!("其中 {outside_filter} 条在当前筛选结果之外。"));
+                        }
+                        text
                     }
-                    CodexConfirm::ModelRestore(stamp) => format!(
-                        "确认后将：备份当前 config.toml → 关闭 ChatGPT → 用 {} 的配置覆盖 config.toml → 重新拉起 ChatGPT。",
-                        stamp
-                    ),
+                    CodexConfirm::ModelRecover(_) => "将关闭 ChatGPT，恢复上次切换前的配置和会话，然后重新启动。".into(),
                 };
                 ui.label(egui::RichText::new(detail).size(12.0).weak());
                 ui.add_space(10.0);
@@ -2698,11 +2337,8 @@ impl LauncherApp {
         if confirm {
             self.codex_confirm = None;
             match kind.clone() {
-                CodexConfirm::Switch => self.start_codex_switch(ctx),
-                CodexConfirm::Restart => self.start_codex_restart(ctx),
-                CodexConfirm::Restore => self.start_codex_restore(ctx),
-                CodexConfirm::Model(model) => self.start_codex_model(model, ctx),
-                CodexConfirm::ModelRestore(stamp) => self.start_codex_model_restore(&stamp, ctx),
+                CodexConfirm::Model { target, config_path, ids, key_id, .. } => self.start_codex_model(target, config_path, ids, key_id, ctx),
+                CodexConfirm::ModelRecover(path) => self.start_codex_model_recovery(path, ctx),
             }
         } else if cancel {
             self.codex_confirm = None;
@@ -2710,67 +2346,12 @@ impl LauncherApp {
         }
     }
 
-    fn start_codex_restart(&mut self, ctx: &egui::Context) {
-        if self.codex_running || self.codex_model_running {
-            return;
-        }
-        let process_name = self.config_mgr.data.global.codex_process_name.clone();
-        let app_id = self.config_mgr.data.global.codex_app_id.clone();
-
-        let (tx, rx) = std::sync::mpsc::channel::<codex::Event>();
-        self.codex_rx = Some(rx);
-        self.codex_running = true;
-        self.codex_log.clear();
-        self.codex_log
-            .push("开始重启 ChatGPT（不换 Key）…".to_string());
-
-        std::thread::spawn(move || {
-            let mut send = |msg: String| {
-                let _ = tx.send(codex::Event::Log(msg));
-            };
-            let outcome = codex::run_restart(&process_name, &app_id, &mut send);
-            let _ = tx.send(codex::Event::Done(outcome));
-        });
-
-        self.status = "正在重启 ChatGPT…".into();
-        ctx.request_repaint();
-    }
 
     /// 读取 auth.json 的当前 key，并让「当前 key」始终跟随它。
     ///
     /// 「当前 key」在新的交互里是只读的，唯一来源就是 auth.json，所以每次刷新都会：
     /// 1. 修正上次「执行成功但对调没落盘」的情况；
     /// 2. 把「当前 key」对齐到真实值，避免界面里存着一个过期的 key。
-    fn codex_refresh_current(&mut self) {
-        match codex::read_current_key(&self.config_mgr.data.global.codex_auth_path) {
-            Ok(key) => {
-                self.codex_current_key = key.to_string();
-                self.codex_current_key_err.clear();
-            }
-            Err(e) => {
-                self.codex_current_key.clear();
-                self.codex_current_key_err = e;
-                return;
-            }
-        }
-
-        let current = self.codex_current_key.clone();
-        let changed = config::adopt_codex_current_key(
-            &mut self.config_mgr.data.global.codex_old_key,
-            &mut self.config_mgr.data.global.codex_new_key,
-            &current,
-        );
-        if changed {
-            match self.config_mgr.save() {
-                Ok(()) => self
-                    .codex_log
-                    .push("ℹ 已按 auth.json 同步「当前 key」".to_string()),
-                Err(e) => self
-                    .codex_log
-                    .push(format!("⚠ 同步「当前 key」后保存失败：{}", e)),
-            }
-        }
-    }
 
     /// 备份目录：与 launcher_config.json 同级下的 backup/
     fn codex_backup_dir(&self) -> std::path::PathBuf {
@@ -2780,231 +2361,124 @@ impl LauncherApp {
             .unwrap_or_else(|| std::path::PathBuf::from("backup"))
     }
 
-    fn start_codex_switch(&mut self, ctx: &egui::Context) {
-        if self.codex_running || self.codex_model_running {
-            return;
-        }
-        let old_key = self.config_mgr.data.global.codex_old_key.trim().to_string();
-        let new_key = self.config_mgr.data.global.codex_new_key.trim().to_string();
-        if old_key.is_empty() {
-            self.status = "❌ 未能从 auth.json 读到当前 key，请检查文件后点「读取」".into();
-            return;
-        }
-        if new_key.is_empty() {
-            self.status = "❌ 请填写「替换为 key」".into();
-            return;
-        }
-        if old_key == new_key {
-            self.status = "❌ 「替换为 key」就是当前正在使用的 key，请换成另一个".into();
-            return;
-        }
 
-        let backup_dir = self.codex_backup_dir();
-        let vault_key = match self.config_mgr.vault_key() {
-            Ok(key) => key,
-            Err(error) => {
-                self.status = format!("❌ 无法读取加密密钥：{error}");
-                return;
-            }
-        };
 
-        let req = codex::Request {
-            auth_path: self.config_mgr.data.global.codex_auth_path.clone(),
-            process_name: self.config_mgr.data.global.codex_process_name.clone(),
-            app_id: self.config_mgr.data.global.codex_app_id.clone(),
-            backup_dir,
-            old_key,
-            new_key,
-            vault_key: vault_key.clone(),
-        };
-
-        let (tx, rx) = std::sync::mpsc::channel::<codex::Event>();
-        self.codex_rx = Some(rx);
-        self.codex_running = true;
-        self.codex_log.clear();
-        self.codex_log.push("开始执行…".to_string());
-
-        let config_path = self.config_mgr.config_path.clone();
-        std::thread::spawn(move || {
-            let mut send = |msg: String| {
-                let _ = tx.send(codex::Event::Log(msg));
-            };
-            let outcome = codex::run_switch(&req, &mut send);
-            // 对调结果直接落盘，不依赖窗口是否可见 / 是否还在轮询
-            if outcome.success && outcome.key_changed {
-                if let Err(e) =
-                    config::set_codex_key_slots(
-                        &config_path,
-                        &outcome.new_used,
-                        &outcome.old_used,
-                        &vault_key,
-                    )
-                {
-                    let _ = tx.send(codex::Event::Log(format!(
-                        "⚠ 后台保存「当前 key / 替换为」失败：{}",
-                        e
-                    )));
-                }
-            }
-            let _ = tx.send(codex::Event::Done(outcome));
-        });
-
-        self.status = "正在执行：关闭 ChatGPT → 替换 auth.json → 重启…".into();
-        ctx.request_repaint();
-    }
-
-    fn start_codex_restore(&mut self, ctx: &egui::Context) {
-        if self.codex_running || self.codex_model_running {
-            return;
-        }
-        let backup_dir = self.codex_backup_dir();
-        let Some(backup_file) = codex::latest_backup(&backup_dir) else {
-            self.status = "❌ 备份目录里没有可恢复的 auth.json 备份".into();
-            return;
-        };
-        let vault_key = match self.config_mgr.vault_key() {
-            Ok(key) => key,
-            Err(error) => {
-                self.status = format!("❌ 无法读取加密密钥：{error}");
-                return;
-            }
-        };
-
-        let req = codex::RestoreRequest {
-            auth_path: self.config_mgr.data.global.codex_auth_path.clone(),
-            process_name: self.config_mgr.data.global.codex_process_name.clone(),
-            app_id: self.config_mgr.data.global.codex_app_id.clone(),
-            backup_dir,
-            backup_file,
-            vault_key,
-        };
-
-        let (tx, rx) = std::sync::mpsc::channel::<codex::Event>();
-        self.codex_rx = Some(rx);
-        self.codex_running = true;
-        self.codex_log.clear();
-        self.codex_log.push("开始恢复最近的 auth.json 备份…".to_string());
-
-        std::thread::spawn(move || {
-            let mut send = |msg: String| {
-                let _ = tx.send(codex::Event::Log(msg));
-            };
-            let outcome = codex::run_restore(&req, &mut send);
-            let _ = tx.send(codex::Event::Done(outcome));
-        });
-
-        self.status = "正在执行：关闭 ChatGPT → 恢复备份 → 重启…".into();
-        ctx.request_repaint();
-    }
-
-    fn poll_codex_events(&mut self, ctx: &egui::Context) {
-        if self.codex_rx.is_none() {
-            return;
-        }
-
-        let mut events = Vec::new();
-        let mut disconnected = false;
-        if let Some(rx) = self.codex_rx.as_ref() {
-            loop {
-                match rx.try_recv() {
-                    Ok(ev) => events.push(ev),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        let mut finished: Option<codex::Outcome> = None;
-        for ev in events {
-            match ev {
-                codex::Event::Log(msg) => self.codex_log.push(msg),
-                codex::Event::Done(outcome) => finished = Some(outcome),
-            }
-        }
-
-        if let Some(outcome) = finished {
-            self.codex_rx = None;
-            self.codex_running = false;
-            self.codex_log = outcome.log;
-            if outcome.success {
-                if outcome.key_changed {
-                    // 按实际使用过的 key 对调：「当前 key」= 刚写入的，「替换为」= 原来的
-                    self.config_mgr.data.global.codex_old_key = outcome.new_used;
-                    self.config_mgr.data.global.codex_new_key = outcome.old_used;
-                    if let Err(e) = self.config_mgr.save() {
-                        self.codex_log
-                            .push(format!("⚠ 保存「当前 key / 替换为」失败：{}", e));
-                    }
-                    self.codex_refresh_current();
-                } else if outcome.restored {
-                    // 恢复备份后「当前 key」跟随文件即可，不做对调
-                    self.codex_refresh_current();
-                }
-                self.status = if outcome.restored {
-                    if outcome.launch_ok {
-                        "✅ 已恢复备份并重启 ChatGPT".into()
-                    } else {
-                        "⚠ 已恢复备份，但 ChatGPT 启动未确认".into()
-                    }
-                } else if outcome.key_changed {
-                    if outcome.launch_ok {
-                        "✅ 已换 Key 并重启 ChatGPT".into()
-                    } else {
-                        "⚠ Key 已切换，但 ChatGPT 启动未确认".into()
-                    }
-                } else {
-                    "✅ ChatGPT 已重启（未修改 auth.json）".into()
-                };
-            } else {
-                self.codex_refresh_current();
-                self.status = if outcome.restored {
-                    "❌ 恢复备份失败，详见执行日志".into()
-                } else if outcome.key_changed {
-                    "❌ 换 Key 失败，详见执行日志".into()
-                } else {
-                    "❌ 重启失败，详见执行日志".into()
-                };
-            }
-        } else if disconnected {
-            self.codex_rx = None;
-            self.codex_running = false;
-            self.codex_log.push("❌ 后台任务异常结束".into());
-            self.status = "❌ 后台任务异常结束".into();
-        }
-
-        if self.codex_running {
-            ctx.request_repaint_after(std::time::Duration::from_millis(150));
-        }
-    }
 
     // ── Codex 换模型 UI ──────────────────────────────────────────────────────
 
     fn ui_codex_model(&mut self, ctx: &egui::Context) {
+        let catalog_result = self
+            .codex_remote_catalog_rx
+            .as_ref()
+            .map(|receiver| receiver.try_recv());
+        match catalog_result {
+            Some(Ok(Ok((provider, base_url, models)))) => {
+                self.codex_remote_catalog_loading = false;
+                self.codex_remote_catalog_rx = None;
+                let request_is_current = self.codex_endpoint_draft.as_ref().is_some_and(|target| {
+                    target.endpoint.provider == provider
+                        && target.settings.base_url.trim() == base_url.trim()
+                });
+                if !request_is_current {
+                    self.status = "已忽略过期的端点模型目录响应".into();
+                } else {
+                    let previous_models = self
+                    .config_mgr
+                    .data
+                    .global
+                    .codex_endpoints
+                    .get(&provider)
+                    .and_then(|settings| codex_model::read_catalog_json(&settings.catalog_json).ok())
+                    .unwrap_or_default();
+                let cached = (provider == "acc")
+                    .then_some(self.codex_acc_catalog.as_deref())
+                    .flatten();
+                let mut models = models
+                    .into_iter()
+                    .map(|mut model| {
+                        if model.efforts.is_empty() {
+                            let metadata = cached
+                                .and_then(|items| items.iter().find(|item| item.name == model.name))
+                                .or_else(|| previous_models.iter().find(|item| item.name == model.name));
+                            if let Some(metadata) = metadata {
+                                model.efforts.clone_from(&metadata.efforts);
+                                if model.default_effort.is_empty() {
+                                    model.default_effort.clone_from(&metadata.default_effort);
+                                }
+                            }
+                        }
+                        model
+                    })
+                    .collect::<Vec<_>>();
+                if provider != "acc" {
+                    if let Some(settings) = self.config_mgr.data.global.codex_endpoints.get(&provider) {
+                        codex_model::apply_model_effort_options(&mut models, settings);
+                    }
+                    match codex_model::encode_catalog(&models) {
+                        Ok(catalog_json) => {
+                            if let Some(settings) = self.config_mgr.data.global.codex_endpoints.get_mut(&provider) {
+                                settings.base_url = base_url.clone();
+                                settings.catalog_json = catalog_json.clone();
+                                settings.catalog.clear();
+                                settings.online_catalog = false;
+                            }
+                            if let Some(target) = self.codex_endpoint_draft.as_mut()
+                                .filter(|target| target.endpoint.provider == provider)
+                            {
+                                target.settings.base_url = base_url.clone();
+                                target.settings.catalog_json = catalog_json;
+                                target.settings.catalog.clear();
+                                target.settings.online_catalog = false;
+                            }
+                            if let Err(error) = self.config_mgr.save() {
+                                self.status = format!("目录已读取，但保存端点配置失败：{error}");
+                            } else {
+                                self.status = "已读取并保存端点模型目录".into();
+                            }
+                        }
+                        Err(error) => self.status = error,
+                    }
+                } else {
+                    self.status = "已从 ACC 端点读取模型目录".into();
+                }
+                    self.codex_remote_catalog = Some((provider, base_url, models));
+                }
+            }
+            Some(Ok(Err(error))) => {
+                self.codex_remote_catalog_loading = false;
+                self.codex_remote_catalog_rx = None;
+                self.status = error;
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.codex_remote_catalog_loading = false;
+                self.codex_remote_catalog_rx = None;
+                self.status = "读取端点模型目录的后台任务异常退出".into();
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+            }
+            None => {}
+        }
         if !self.codex_model_auto_loaded {
             self.codex_model_auto_loaded = true;
             self.codex_model_refresh_current();
-            self.refresh_codex_model_templates();
-        }
-        if !self.codex_deepseek_key_loaded {
-            self.codex_deepseek_key_loaded = true;
-            self.codex_deepseek_key = self.config_mgr.data.global.codex_deepseek_key.clone();
+            self.refresh_codex_model_data();
         }
 
         let mut do_refresh = false;
-        let mut do_save_ds_key = false;
-        let mut do_reload_ds_key = false;
-        let mut ask: Option<codex_model::ModelKind> = None;
-        let mut ask_restore: Option<String> = None;
+        let mut ask = false;
+        let mut start_clicked = false;
+        let mut ask_recover = false;
+        let mut save_endpoint = false;
+        let mut save_model_efforts: Option<(String, String)> = None;
+        let mut catalog_refresh: Option<(String, String)> = None;
 
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add_space(ui_theme::SPACE_2);
                 ui_theme::hint(
                     ui,
-                    "备份 → 关闭 ChatGPT → 合并写入 config.toml → 重新拉起；只改模型相关几项，其余配置与历史会话不动。",
+                    "选择端点、Key、模型和档位。启动时会备份配置，并迁移勾选的会话。",
                 );
                 ui.add_space(ui_theme::SPACE_4);
 
@@ -3049,583 +2523,503 @@ impl LauncherApp {
                 });
                 ui.add_space(ui_theme::SPACE_4);
 
-                let can_start = !self.codex_running
-                    && !self.codex_model_running
+                let can_start = !self.codex_model_running
                     && self.codex_confirm.is_none();
-                let templates = self.codex_model_templates.clone();
-                ui.columns(2, |columns| {
-                    for (index, info) in templates.iter().enumerate() {
-                        let Some(column) = columns.get_mut(index) else {
-                            continue;
-                        };
-                        ui_theme::card(column, |ui| {
-                            ui.heading(info.kind.label());
-                            if info.kind.needs_template() {
-                                let file_name = info
-                                    .path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
-                                let line = if info.model.is_empty() {
-                                    "模板未读取".to_string()
-                                } else if file_name.is_empty() {
-                                    format!("model：{}", info.model)
-                                } else {
-                                    format!("model：{}（模板：{}）", info.model, file_name)
-                                };
-                                let resp =
-                                    ui.label(egui::RichText::new(line).small());
-                                if !info.path.as_os_str().is_empty() {
-                                    resp.on_hover_text(info.path.display().to_string());
-                                }
-                            } else {
-                                ui.label(
-                                    egui::RichText::new("无需模板：自动恢复切换前的模型")
-                                        .small()
-                                        .weak(),
-                                );
-                            }
-                            if !info.warning.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(format!("⚠ {}", info.warning))
-                                        .small()
-                                        .color(egui::Color32::from_rgb(200, 80, 40)),
-                                );
-                            }
-
-                            if info.kind == codex_model::ModelKind::Deepseek {
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("Key").small().weak());
-                                    let eye = if self.codex_deepseek_key_visible {
-                                        "🙈"
-                                    } else {
-                                        "👁"
-                                    };
-                                    if ui
-                                        .small_button("💾")
-                                        .on_hover_text("保存 Key 到 config.deepseek.toml")
-                                        .clicked()
-                                    {
-                                        do_save_ds_key = true;
-                                    }
-                                    if ui
-                                        .small_button("🔄")
-                                        .on_hover_text("从模板重新读取")
-                                        .clicked()
-                                    {
-                                        do_reload_ds_key = true;
-                                    }
-                                    if ui
-                                        .small_button(eye)
-                                        .on_hover_text("显示/隐藏")
-                                        .clicked()
-                                    {
-                                        self.codex_deepseek_key_visible =
-                                            !self.codex_deepseek_key_visible;
-                                    }
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.codex_deepseek_key)
-                                            .password(!self.codex_deepseek_key_visible)
-                                            .hint_text("DeepSeek key")
-                                            .desired_width(ui.available_width()),
-                                    );
-                                });
-                            } else {
-                                // 与 DeepSeek 的 Key 行等高，保证两卡按钮位置对齐
-                                ui.add_space(44.0);
-                            }
-
-                            // 已在目标端点且关键项齐全：禁用按钮，避免重复关闭/重启
-                            let is_current = self.codex_model_active == Some(info.kind);
-                            let button_text = if is_current {
-                                format!("✅ 当前已是 {}", info.kind.label())
-                            } else {
-                                format!("🚀 使用 {} 模型启动", info.kind.label())
-                            };
-                            let button = egui::Button::new(
-                                egui::RichText::new(button_text).strong(),
-                            )
-                            .min_size(egui::vec2(ui.available_width(), 42.0));
-                            let enabled = can_start && !is_current;
-                            let resp = ui.add_enabled(enabled, button);
-                            if is_current {
-                                resp.clone().on_hover_text(
-                                    "当前配置已经是该端点，重复点击不会有任何改动",
-                                );
-                            } else if resp.clicked() {
-                                ask = Some(info.kind);
-                            }
-                            let hint = if is_current {
-                                "已生效，无需切换"
-                            } else if info.kind.needs_template() {
-                                "备份 → 关闭 ChatGPT → 合并写入 → 重启"
-                            } else {
-                                "备份 → 关闭 ChatGPT → 恢复切换前模型 → 重启"
-                            };
-                            ui.label(egui::RichText::new(hint).small().weak());
-                        });
-                    }
-                });
-
-                ui_theme::hint(
-                    ui,
-                    "只写入 model / model_provider / model_catalog_json / [model_providers.deepseek] / [desktop].enabled-reasoning-efforts，其余配置原样保留；切换前自动备份 4 个文件。",
+                let config_path = codex_model::resolve_config_path(
+                    &self.config_mgr.data.global.codex_config_path,
                 );
-
-                // ── 会话迁移 / 还原（左右两栏）──────────────────────────────
-                ui.add_space(ui_theme::SPACE_4);
-                let avail_w = ui.available_width();
-                let candidates = self.codex_thread_candidates.clone();
-                let providers: Vec<String> = candidates
-                    .iter()
-                    .map(|t| t.provider.clone())
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .filter(|p| !p.is_empty())
-                    .collect();
-                let projects: Vec<String> = candidates
-                    .iter()
-                    .map(|t| t.project.clone())
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .filter(|p| !p.is_empty())
-                    .collect();
-
-                let mut filter = self.codex_thread_filter.clone();
-                if !filter.is_empty()
-                    && !providers.iter().any(|p| p.eq_ignore_ascii_case(&filter))
-                {
-                    filter.clear();
-                }
-                let mut project = self.codex_thread_project.clone();
-                if !project.is_empty() && !projects.iter().any(|p| p == &project) {
-                    project.clear();
-                }
-                let mut query = self.codex_thread_query.clone();
-                let mut selected = self.codex_thread_selected.clone();
-                let mut page = self.codex_thread_page;
-                let mut refresh_now = false;
-                let mut filters_changed = false;
-                let mut target = self.codex_thread_target.unwrap_or_else(|| {
-                    match self.codex_model_active {
-                        Some(codex_model::ModelKind::Gpt) => codex_model::ModelKind::Deepseek,
-                        _ => codex_model::ModelKind::Gpt,
+                ui_theme::card(ui, |ui| {
+                    let Some(mut target) = self.codex_endpoint_draft.take() else { return };
+                    if target.settings.name.trim().is_empty() {
+                        target.settings.name.clone_from(&target.endpoint.label);
                     }
-                });
-                let mut target_changed = false;
-
-                let total = candidates.len();
-                let matched: Vec<codex_threads::ThreadEntry> = candidates
-                    .iter()
-                    .filter(|t| filter.is_empty() || t.provider.eq_ignore_ascii_case(&filter))
-                    .filter(|t| project.is_empty() || t.project == project)
-                    .filter(|t| {
-                        query.trim().is_empty()
-                            || t.title.contains(query.trim())
-                            || t.id.contains(query.trim())
-                    })
-                    .cloned()
-                    .collect();
-                const PAGE_SIZE: usize = 10;
-                let pages = (matched.len() + PAGE_SIZE - 1) / PAGE_SIZE;
-                if page >= pages {
-                    page = pages.saturating_sub(1);
-                }
-                let start_idx = page * PAGE_SIZE;
-                let visible: Vec<codex_threads::ThreadEntry> = matched
-                    .iter()
-                    .skip(start_idx)
-                    .take(PAGE_SIZE)
-                    .cloned()
-                    .collect();
-
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2((avail_w * 0.64).max(420.0), 460.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui_theme::card(ui, |ui| {
-                                ui.set_min_height(430.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("历史会话模型端点跟随切换").strong());
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "已选 {} / 共 {} 条",
-                                            selected.len(),
-                                            total
-                                        ))
-                                        .small()
-                                        .weak(),
-                                    );
-                                });
-                                ui_theme::hint(
-                                    ui,
-                                    "勾选的会话会在下次切换时对齐目标 provider 与 model；只改 model / model_provider，不动推理档位；写库前会备份 state_5.sqlite。",
-                                );
-                                ui.add_space(ui_theme::SPACE_2);
-
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("目标端点").small().weak());
-                                    egui::ComboBox::from_id_salt("codex_thread_target")
-                                        .selected_text(target.label())
-                                        .width(88.0)
-                                        .show_ui(ui, |ui| {
-                                            for k in codex_model::ModelKind::ALL {
-                                                if ui
-                                                    .selectable_label(target == k, k.label())
-                                                    .clicked()
-                                                {
-                                                    target = k;
-                                                    target_changed = true;
-                                                }
-                                            }
-                                        });
-                                    ui.label(egui::RichText::new("工程").small().weak());
-                                    egui::ComboBox::from_id_salt("codex_thread_project")
-                                        .selected_text(if project.is_empty() {
-                                            "全部".to_string()
-                                        } else {
-                                            project.clone()
-                                        })
-                                        .width(110.0)
-                                        .show_ui(ui, |ui| {
-                                            if ui
-                                                .selectable_label(project.is_empty(), "全部")
-                                                .clicked()
-                                            {
-                                                project.clear();
-                                                filters_changed = true;
-                                            }
-                                            for p in &projects {
-                                                if ui
-                                                    .selectable_label(&project == p, p.as_str())
-                                                    .clicked()
-                                                {
-                                                    project = p.clone();
-                                                    filters_changed = true;
-                                                }
-                                            }
-                                        });
-                                    ui.label(egui::RichText::new("provider").small().weak());
-                                    egui::ComboBox::from_id_salt("codex_thread_filter")
-                                        .selected_text(if filter.is_empty() {
-                                            "全部".to_string()
-                                        } else {
-                                            filter.clone()
-                                        })
-                                        .width(88.0)
-                                        .show_ui(ui, |ui| {
-                                            if ui
-                                                .selectable_label(filter.is_empty(), "全部")
-                                                .clicked()
-                                            {
-                                                filter.clear();
-                                                filters_changed = true;
-                                            }
-                                            for p in &providers {
-                                                if ui
-                                                    .selectable_label(
-                                                        filter.eq_ignore_ascii_case(p),
-                                                        p.as_str(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    filter = p.clone();
-                                                    filters_changed = true;
-                                                }
-                                            }
-                                        });
-                                    let resp = ui.add(
-                                        egui::TextEdit::singleline(&mut query)
-                                            .hint_text("按标题筛选")
-                                            .desired_width(130.0),
-                                    );
-                                    if resp.changed() {
-                                        filters_changed = true;
-                                    }
-                                    if ui.small_button("刷新").clicked() {
-                                        refresh_now = true;
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    if ui.small_button("全选本页").clicked() {
-                                        for t in &visible {
-                                            selected.insert(t.id.clone());
+                    ui.add_enabled_ui(can_start, |ui| {
+                        ui.label("目标端点");
+                        let current_provider = codex_model::current_provider(&config_path);
+                        let endpoint_labels = self.codex_endpoints.iter().map(|endpoint| {
+                            let name = self.config_mgr.data.global.codex_endpoints.get(&endpoint.provider)
+                                .map(|settings| settings.name.trim()).filter(|name| !name.is_empty())
+                                .unwrap_or(endpoint.label.as_str());
+                            let label = if endpoint.provider.eq_ignore_ascii_case(&current_provider) {
+                                format!("{name}（当前端点）")
+                            } else {
+                                name.to_owned()
+                            };
+                            (endpoint.clone(), label)
+                        }).collect::<Vec<_>>();
+                        ui.horizontal_wrapped(|ui| {
+                            egui::ComboBox::from_id_salt("codex_target_provider")
+                                .selected_text(if target.settings.name.trim().is_empty() { &target.endpoint.label } else { &target.settings.name })
+                                .show_ui(ui, |ui| {
+                                    for (endpoint, label) in &endpoint_labels {
+                                        if ui.selectable_label(target.endpoint.provider == endpoint.provider, label).clicked()
+                                            && target.endpoint.provider != endpoint.provider
+                                        {
+                                            target = codex_model::SwitchTarget {
+                                                settings: codex_model::endpoint_settings(
+                                                    &self.config_mgr.data.global, &config_path, &endpoint.provider,
+                                                ),
+                                                endpoint: endpoint.clone(),
+                                                available_efforts: None,
+                                            };
+                                            self.codex_endpoint_effort_text = target.settings.efforts.join(", ");
                                         }
                                     }
-                                    if ui.small_button("清空").clicked() {
-                                        selected.clear();
-                                    }
-                                    if ui
-                                        .add_enabled(page > 0, egui::Button::new("上一页"))
-                                        .clicked()
-                                    {
-                                        page = page.saturating_sub(1);
-                                    }
-                                    if ui
-                                        .add_enabled(page + 1 < pages, egui::Button::new("下一页"))
-                                        .clicked()
-                                    {
-                                        page += 1;
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "匹配 {} 条，第 {}/{} 页",
-                                            matched.len(),
-                                            if pages == 0 { 0 } else { page + 1 },
-                                            pages
-                                        ))
-                                        .small()
-                                        .weak(),
-                                    );
                                 });
-                                ui.add_space(ui_theme::SPACE_1);
-                                {
-                                        for t in &visible {
-                                            ui.horizontal(|ui| {
-                                                let mut checked = selected.contains(&t.id);
-                                                if ui.checkbox(&mut checked, "").changed() {
-                                                    if checked {
-                                                        selected.insert(t.id.clone());
-                                                    } else {
-                                                        selected.remove(&t.id);
-                                                    }
-                                                }
-                                                let project_name: String = if t.project.is_empty()
-                                                {
-                                                    "（无工程）".to_string()
-                                                } else {
-                                                    t.project.chars().take(10).collect()
-                                                };
-                                                let title: String = if t.title.is_empty() {
-                                                    t.id.chars().take(8).collect()
-                                                } else {
-                                                    t.title.chars().take(28).collect()
-                                                };
-                                                let text = format!(
-                                                    "{}  \u{00b7}  {}  \u{00b7}  {} / {}",
-                                                    project_name, title, t.provider, t.model
-                                                );
-                                                let resp = ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(text).small(),
-                                                    )
-                                                    .sense(egui::Sense::click()),
-                                                );
-                                                if resp.hovered() {
-                                                    ui.ctx().set_cursor_icon(
-                                                        egui::CursorIcon::PointingHand,
-                                                    );
-                                                }
-                                                if resp.clicked() {
-                                                    if selected.contains(&t.id) {
-                                                        selected.remove(&t.id);
-                                                    } else {
-                                                        selected.insert(t.id.clone());
-                                                    }
-                                                }
-                                            });
-                                        }
-                                }
-                            });
-                        },
-                    );
-
-                    ui.add_space(ui_theme::SPACE_4);
-
-                    ui.allocate_ui_with_layout(
-                        egui::vec2((avail_w * 0.32).max(300.0), 460.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui_theme::card(ui, |ui| {
-                                ui.set_min_height(430.0);
-                                ui_theme::section_title(
-                                    ui,
-                                    &format!(
-                                        "还原到切换前的配置（{} 份）",
-                                        self.codex_model_snapshots.len()
-                                    ),
-                                );
-                                ui_theme::hint(ui, "用备份覆盖 config.toml 并重启 ChatGPT");
-                                ui.add_space(ui_theme::SPACE_2);
-                                let snapshots = self.codex_model_snapshots.clone();
-                                if snapshots.is_empty() {
-                                    ui.label(egui::RichText::new("（还没有备份）").small().weak());
-                                } else {
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("codex_model_snapshots")
-                                        .max_height(390.0)
-                                        .show(ui, |ui| {
-                                            for snap in snapshots.iter().take(20) {
-                                                if snap.from_model.is_empty() {
-                                                    ui.label(
-                                                        egui::RichText::new(&snap.stamp)
-                                                            .monospace()
-                                                            .small(),
-                                                    );
-                                                } else {
-                                                    let desc = format!(
-                                                        "{} → {}",
-                                                        codex_model::snapshot_compact_label(
-                                                            &snap.from_provider,
-                                                            &snap.from_model
-                                                        ),
-                                                        codex_model::snapshot_compact_label(
-                                                            &snap.to_provider,
-                                                            &snap.to_model
-                                                        )
-                                                    );
-                                                    ui.label(
-                                                        egui::RichText::new(desc)
-                                                            .monospace()
-                                                            .small(),
-                                                    )
-                                                    .on_hover_text(format!(
-                                                        "{} → {}\n{}",
-                                                        codex_model::snapshot_side_label(
-                                                            &snap.from_provider,
-                                                            &snap.from_model,
-                                                            &snap.from_effort
-                                                        ),
-                                                        codex_model::snapshot_side_label(
-                                                            &snap.to_provider,
-                                                            &snap.to_model,
-                                                            &snap.to_effort
-                                                        ),
-                                                        snap.stamp
-                                                    ));
-                                                }
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(&snap.stamp)
-                                                            .small()
-                                                            .weak(),
-                                                    );
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            if ui
-                                                                .add_enabled(
-                                                                    can_start,
-                                                                    egui::Button::new("还原"),
-                                                                )
-                                                                .on_hover_text(format!(
-                                                                    "{}\n包含：{}",
-                                                                    snap.dir.display(),
-                                                                    snap.files.join("、")
-                                                                ))
-                                                                .clicked()
-                                                            {
-                                                                ask_restore =
-                                                                    Some(snap.stamp.clone());
-                                                            }
-                                                        },
-                                                    );
-                                                });
-                                                ui.add_space(ui_theme::SPACE_1);
-                                            }
-                                        });
-                                }
-                            });
-        egui::CollapsingHeader::new("执行日志")
-                            .default_open(false)
-                            .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if self.codex_model_running {
-                                ui.add(egui::Spinner::new());
-                                ui.label("执行中…");
+                            start_clicked = ui.add_enabled(can_start, egui::Button::new("使用所选端点启动")).clicked();
+                            if ui.button(if self.codex_add_endpoint_open { "收起添加" } else { "＋ 添加端点" }).clicked() {
+                                self.codex_add_endpoint_open = !self.codex_add_endpoint_open;
                             }
                         });
-                        egui::ScrollArea::vertical()
-                            .max_height(220.0)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                if self.codex_model_log.is_empty() {
-                                    ui.label(egui::RichText::new("（尚未执行）").weak());
-                                }
-                                for line in &self.codex_model_log {
-                                    ui.label(egui::RichText::new(line).monospace().small());
-                                }
-                            });
-                            });
 
-                        egui::CollapsingHeader::new("高级设置")
-                            .default_open(false)
-                            .show(ui, |ui| {
-                            egui::Grid::new("codex_model_advanced")
-                                .num_columns(2)
-                                .spacing([8.0, 6.0])
-                                .min_col_width(80.0)
-                                .show(ui, |ui| {
-                                    ui.label("config.toml:");
-                                    let resp = ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut self.config_mgr.data.global.codex_config_path,
-                                        )
-                                        .hint_text("留空 = 用户目录\\.codex\\config.toml")
-                                        .desired_width(f32::INFINITY),
-                                    );
-                                    if resp.changed() {
-                                        let _ = self.config_mgr.save();
+                        if self.codex_add_endpoint_open {
+                            ui.group(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(egui::TextEdit::singleline(&mut self.codex_new_provider)
+                                        .desired_width(150.0).hint_text("端点 ID，例如 kimi"));
+                                    ui.add(egui::TextEdit::singleline(&mut self.codex_new_provider_url)
+                                        .desired_width(360.0).hint_text("端点地址，例如 https://gateway.example/v1"));
+                                    if ui.button("添加端点").clicked() {
+                                        self.codex_add_endpoint_open =
+                                            !self.add_codex_custom_endpoint(&mut target);
                                     }
-                                    ui.end_row();
                                 });
-                            ui.label(
-                                egui::RichText::new(
-                                    "进程名和启动入口沿用「Codex 换 Key」tab 里的高级设置。",
-                                )
-                                .size(12.0)
-                                .weak(),
-                            );
-                        },
-                    );
+                            });
+                        }
+
+                        if target.settings.base_url.is_empty() {
+                            target.settings.base_url.clone_from(&target.settings.imported_base_url);
+                        }
+                        let saved_base_url = self.config_mgr.data.global.codex_endpoints.get(&target.endpoint.provider)
+                            .map(|settings| if settings.base_url.trim().is_empty() { settings.imported_base_url.trim() } else { settings.base_url.trim() })
+                            .unwrap_or("");
+                        let catalog_request = (target.endpoint.provider.clone(), saved_base_url.to_owned());
+                        if target.endpoint.provider != "acc"
+                            && target.settings.catalog_json.trim().is_empty()
+                            && !saved_base_url.is_empty()
+                            && target.settings.base_url.trim() == saved_base_url
+                            && codex_model::validate_endpoint_url(saved_base_url).is_ok()
+                            && self.codex_key_selection(&target.endpoint.provider).is_some()
+                            && !self.codex_remote_catalog_loading
+                            && self.codex_remote_catalog_attempted.as_ref() != Some(&catalog_request)
+                        {
+                            catalog_refresh = Some(catalog_request);
+                        }
+                        ui_theme::section_title(ui, "端点配置");
+                        let base_url_before_edit = target.settings.base_url.clone();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("端点名称");
+                            ui.add(egui::TextEdit::singleline(&mut target.settings.name)
+                                .desired_width(180.0).hint_text(&target.endpoint.label));
+                            ui.label("端点地址");
+                            let url_changed = ui.add(egui::TextEdit::singleline(&mut target.settings.base_url)
+                                .desired_width(320.0).hint_text("https://api.example.com/v1"))
+                                .changed();
+                            if url_changed && target.settings.base_url.trim() != base_url_before_edit.trim() {
+                                codex_model::invalidate_catalog(&mut target.settings);
+                                target.available_efforts = None;
+                            }
+                            if ui.button("保存端点").clicked() {
+                                save_endpoint = true;
+                            }
+                        });
+
+                        let is_acc = target.endpoint.provider == "acc";
+                        let allowed = codex_model::target_allowed(&target);
+                        let catalog = if !is_acc && !target.settings.catalog_json.trim().is_empty() {
+                            codex_model::read_catalog_json(&target.settings.catalog_json).map(Some)
+                        } else {
+                            codex_model::target_catalog(&config_path, &target)
+                                .as_deref().map(codex_model::read_catalog).transpose()
+                        };
+                        let local_models = catalog.as_ref().ok().and_then(|value| value.as_ref());
+                        let cached = (local_models.is_none() && target.endpoint.provider == "acc")
+                            .then_some(self.codex_acc_catalog.as_ref()).flatten();
+                        let remote = self.codex_remote_catalog.as_ref()
+                            .filter(|(provider, url, _)| {
+                                provider == &target.endpoint.provider
+                                    && url.trim() == target.settings.base_url.trim()
+                            })
+                            .map(|(_, _, models)| models);
+                        let models = if is_acc { remote.or(local_models).or(cached) } else { local_models.or(remote) };
+                        ui_theme::section_title(ui, "模型目录");
+                        ui.horizontal_wrapped(|ui| {
+                            if self.codex_remote_catalog_loading {
+                                ui.add(egui::Spinner::new());
+                                ui.label("正在读取端点模型目录…");
+                            }
+                            if ui.add_enabled(!self.codex_remote_catalog_loading, egui::Button::new("刷新模型列表")).clicked() {
+                                catalog_refresh = Some((target.endpoint.provider.clone(), target.settings.base_url.clone()));
+                            }
+                            if !is_acc && local_models.is_some() {
+                                ui.label("来源：此端点的加密配置目录");
+                            } else if remote.is_some() {
+                                ui.label("来源：端点 /v1/models");
+                            } else if cached.is_some() {
+                                ui.label("来源：Codex 本地模型缓存");
+                            } else if local_models.is_some() {
+                                ui.label("来源：配置的模型目录文件");
+                            }
+                        });
+                        let mut names = models.map(|value| value.iter().map(|model| model.name.clone()).collect::<Vec<_>>())
+                            .unwrap_or_default();
+                        if models.is_none() {
+                            if !target.settings.model.is_empty() {
+                                names.push(target.settings.model.clone());
+                            }
+                            for snapshot in &self.codex_model_snapshots {
+                                if snapshot.from_provider == target.endpoint.provider && !snapshot.from_model.is_empty() {
+                                    names.push(snapshot.from_model.clone());
+                                }
+                                if snapshot.to_provider == target.endpoint.provider && !snapshot.to_model.is_empty() {
+                                    names.push(snapshot.to_model.clone());
+                                }
+                            }
+                            names.sort();
+                            names.dedup();
+                        }
+                        let previous_model = target.settings.model.clone();
+                        let mut manual_model_changed = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("模型");
+                            if models.is_some() {
+                                egui::ComboBox::from_id_salt("codex_target_model")
+                                    .width(220.0)
+                                    .selected_text(if target.settings.model.is_empty() { "选择模型" } else { &target.settings.model })
+                                    .show_ui(ui, |ui| {
+                                        for name in &names {
+                                            ui.selectable_value(&mut target.settings.model, name.clone(), name);
+                                        }
+                                    });
+                            } else {
+                                manual_model_changed = ui.add(egui::TextEdit::singleline(&mut target.settings.model)
+                                    .desired_width(180.0).hint_text("输入模型名")).changed();
+                            }
+                            ui.label("推理等级");
+                            let model = models.and_then(|items| items.iter().find(|item| item.name == target.settings.model));
+                            let efforts = codex_model::target_efforts(&target, model, allowed.as_deref());
+                            if previous_model != target.settings.model || manual_model_changed || !efforts.contains(&target.settings.effort) {
+                                target.settings.effort = codex_model::preferred_effort(&target.settings, model, &efforts);
+                            }
+                            let effort_label = |effort: &str| format!("{} · {}", effort, codex_model::effort_label(effort));
+                            egui::ComboBox::from_id_salt("codex_target_effort")
+                                .width(150.0)
+                                .selected_text(effort_label(&target.settings.effort))
+                                .show_ui(ui, |ui| {
+                                    for effort in &efforts {
+                                        ui.selectable_value(&mut target.settings.effort, effort.clone(), effort_label(effort));
+                                    }
+                                });
+                        });
+                        let model = models.and_then(|items| items.iter().find(|item| item.name == target.settings.model));
+                        let effort_edit_key = format!("{}::{}", target.endpoint.provider, target.settings.model);
+                        if !is_acc && self.codex_model_effort_edit_model != effort_edit_key {
+                            self.codex_model_effort_edit_model = effort_edit_key;
+                            self.codex_model_effort_edit_text = model
+                                .map(|model| model.efforts.join(", "))
+                                .unwrap_or_default();
+                        }
+                        let efforts = codex_model::target_efforts(&target, model, allowed.as_deref());
+                        target.available_efforts = model
+                            .filter(|model| !model.efforts.is_empty())
+                            .map(|model| model.efforts.clone());
+                        if previous_model != target.settings.model || manual_model_changed || !efforts.contains(&target.settings.effort) {
+                            target.settings.effort = codex_model::preferred_effort(&target.settings, model, &efforts);
+                        }
+                        if !target.settings.model.is_empty() && efforts.contains(&target.settings.effort) {
+                            target.settings.model_efforts.insert(target.settings.model.clone(), target.settings.effort.clone());
+                        }
+                        if !is_acc && model.is_some() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("此模型可用档位");
+                                ui.add(egui::TextEdit::singleline(&mut self.codex_model_effort_edit_text)
+                                    .desired_width(360.0)
+                                    .hint_text("例如 low, medium, high"));
+                                if ui.button("保存此模型档位").clicked() {
+                                    save_model_efforts = Some((
+                                        target.settings.model.clone(),
+                                        self.codex_model_effort_edit_text.clone(),
+                                    ));
+                                }
+                            });
+                        }
+                        let model_is_available = models.is_none() || model.is_some();
+                        let catalog_is_valid = catalog.is_ok();
+                        let selected_effort_is_valid = efforts.contains(&target.settings.effort);
+                        let catalog_error = catalog.as_ref().err().map(ToString::to_string);
+                        let model_metadata_missing = model.is_none()
+                            && !target.settings.model.is_empty()
+                            && catalog.is_ok();
+
+                        if let Some(message) = catalog_error {
+                            ui.label(message);
+                        }
+                        if model_metadata_missing {
+                            ui.label("暂无此模型的档位元数据");
+                        }
+                        self.ui_codex_model_key_controls(ui, &target.endpoint.provider);
+                        let has_key = self.codex_key_selection(&target.endpoint.provider).is_some();
+
+                        let pending = codex_model::has_pending_switch(&config_path);
+                        if pending {
+                            ui.label("检测到上次切换未完成，本次启动前会先恢复。");
+                            ask_recover = ui.button("恢复未完成的切换").clicked();
+                        }
+                        let valid = !target.settings.model.trim().is_empty()
+                            && model_is_available
+                            && selected_effort_is_valid
+                            && catalog_is_valid
+                            && has_key;
+                        if start_clicked && valid {
+                            ask = true;
+                        } else if start_clicked {
+                            ui.label("请先选择可用模型和有效推理等级，并确认端点 Key 已配置。");
+                        }
+                    });
+                    self.codex_endpoint_draft = Some(target);
                 });
 
-                self.codex_thread_filter = filter;
-                self.codex_thread_query = query;
-                self.codex_thread_project = project;
-                self.codex_thread_page = if filters_changed { 0 } else { page };
-                self.codex_thread_selected = selected;
-                self.codex_thread_target = Some(target);
-                if refresh_now || target_changed {
-                    self.refresh_codex_thread_candidates();
-                }
-
-                
+                ui.add_space(ui_theme::SPACE_4);
+                ui_theme::card(ui, |ui| self.ui_codex_sessions(ui));
+                egui::CollapsingHeader::new("执行日志").default_open(self.codex_model_running).show(ui, |ui| {
+                    if self.codex_model_running {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new());
+                            ui.label("执行中…");
+                        });
+                    }
+                    egui::ScrollArea::vertical().max_height(220.0).stick_to_bottom(true).show(ui, |ui| {
+                        for line in &self.codex_model_log {
+                            ui.label(egui::RichText::new(line).monospace().small());
+                        }
+                    });
+                });
+                egui::CollapsingHeader::new("高级设置").show(ui, |ui| {
+                    ui.label("config.toml");
+                    if ui.add_enabled(can_start, egui::TextEdit::singleline(
+                        &mut self.config_mgr.data.global.codex_config_path,
+                    ).hint_text("留空使用用户目录下的 .codex/config.toml")).changed()
+                    {
+                        if let Err(error) = self.config_mgr.save() {
+                            self.status = format!("❌ 保存配置路径失败：{error}");
+                        }
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("进程名");
+                        if ui.add_enabled(can_start, egui::TextEdit::singleline(
+                            &mut self.config_mgr.data.global.codex_process_name,
+                        ).desired_width(150.0).hint_text(codex::DEFAULT_PROCESS_NAME)).changed() {
+                            let _ = self.config_mgr.save();
+                        }
+                        ui.label("App ID");
+                        if ui.add_enabled(can_start, egui::TextEdit::singleline(
+                            &mut self.config_mgr.data.global.codex_app_id,
+                        ).desired_width(230.0).hint_text(codex::DEFAULT_APP_ID)).changed() {
+                            let _ = self.config_mgr.save();
+                        }
+                    });
                 });
             });
         });
 
-        if do_refresh {
+        let configured =
+            codex_model::resolve_config_path(&self.config_mgr.data.global.codex_config_path);
+        if configured != self.codex_session_path {
             self.codex_model_refresh_current();
-            self.refresh_codex_model_templates();
-            self.status = "已刷新 config.toml / 模板状态".into();
+            self.refresh_codex_model_data();
         }
-        if do_reload_ds_key {
-            self.codex_deepseek_key = self.config_mgr.data.global.codex_deepseek_key.clone();
-            self.status = "已重新读取加密保存的 DeepSeek key".into();
-        }
-        if do_save_ds_key {
-            let key = self.codex_deepseek_key.trim().to_string();
-            if key.is_empty() {
-                self.status = "❌ DeepSeek key 不能为空".into();
-            } else {
-                self.config_mgr.data.global.codex_deepseek_key = key;
-                match self.config_mgr.save() {
-                    Ok(()) => self.status = "✅ DeepSeek key 已加密保存".into(),
-                    Err(error) => self.status = format!("❌ 保存失败：{error}"),
+        if save_endpoint {
+            if let Some(target) = self.codex_endpoint_draft.clone() {
+                if self.save_codex_endpoint(&target) {
+                    self.status = "✅ 已保存端点设置".into();
                 }
             }
         }
-        if let Some(kind) = ask {
-            self.codex_confirm = Some(CodexConfirm::Model(kind));
-            self.status = format!("等待确认：将切换到 {} 模型", kind.label());
+        if let Some((model_name, options)) = save_model_efforts {
+            if let Some(mut target) = self.codex_endpoint_draft.take() {
+                self.save_codex_model_effort_options(&mut target, &model_name, &options);
+                self.codex_endpoint_draft = Some(target);
+            }
         }
-        if let Some(stamp) = ask_restore {
-            self.codex_confirm = Some(CodexConfirm::ModelRestore(stamp.clone()));
-            self.status = format!("等待确认：将还原到 {} 的配置", stamp);
+        if let Some((provider, base_url)) = catalog_refresh {
+            self.start_codex_catalog_refresh(&provider, &base_url);
+        }
+        if do_refresh {
+            self.codex_model_refresh_current();
+            self.refresh_codex_model_data();
+            self.status = "已刷新 config.toml 与端点信息".into();
+        }
+        if ask {
+            if let Some(target) = self.codex_endpoint_draft.clone() {
+                let selection = &self.codex_thread_selected;
+                let matching = codex_threads::matching_selection(
+                    &configured,
+                    selection,
+                    &self.codex_thread_filter,
+                    &self.codex_thread_project,
+                    &self.codex_thread_query,
+                );
+                match matching {
+                    Ok(matching) => {
+                        self.codex_confirm = Some(CodexConfirm::Model {
+                            key_id: self.codex_key_selection(&target.endpoint.provider).map(str::to_owned),
+                            target,
+                            config_path: self.config_mgr.data.global.codex_config_path.clone(),
+                            ids: selection.iter().cloned().collect(),
+                            outside_filter: selection.len().saturating_sub(matching.len()),
+                        })
+                    }
+                    Err(error) => self.status = format!("❌ {error}"),
+                }
+            }
+        }
+        if ask_recover {
+            self.codex_confirm = Some(CodexConfirm::ModelRecover(
+                self.config_mgr.data.global.codex_config_path.clone(),
+            ));
+        }
+    }
+
+    fn start_codex_catalog_refresh(&mut self, provider: &str, base_url: &str) {
+        let mut key = self.codex_key_selection(provider).and_then(|id| {
+            self.config_mgr.data.global.codex_provider_keys.get(provider)
+                .and_then(|keys| keys.keys.get(id)).map(|entry| entry.key.clone())
+        }).unwrap_or_default();
+        if key.trim().is_empty() && provider == "acc" {
+            key = codex::read_current_key(&self.config_mgr.data.global.codex_auth_path)
+                .map(|value| value.to_string()).unwrap_or_default();
+        }
+        if key.trim().is_empty() {
+            self.status = "请先为此端点选择一个 Key".into();
+            return;
+        }
+        let base_url = base_url.trim().to_owned();
+        if base_url.is_empty() {
+            self.status = "请先填写端点地址并保存".into();
+            return;
+        }
+        if let Err(error) = codex_model::validate_endpoint_url(&base_url) {
+            self.status = error.into();
+            return;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let provider = provider.to_owned();
+        let request_url = base_url.clone();
+        self.codex_remote_catalog_attempted = Some((provider.clone(), request_url.clone()));
+        self.codex_remote_catalog_rx = Some(receiver);
+        self.codex_remote_catalog_loading = true;
+        std::thread::spawn(move || {
+            let key = zeroize::Zeroizing::new(key);
+            let result = codex_model::fetch_openai_model_catalog(&base_url, &key)
+                .map(|models| (provider, request_url, models));
+            let _ = sender.send(result);
+        });
+    }
+
+    fn ui_codex_sessions(&mut self, ui: &mut egui::Ui) {
+        ui_theme::section_title(ui, "迁移勾选的会话");
+        let mut filters_changed = false;
+        let mut refresh = false;
+        ui.horizontal_wrapped(|ui| {
+            filters_changed |= codex_session_filter(
+                ui,
+                "工程",
+                &self.codex_session_options.projects,
+                &mut self.codex_thread_project,
+            );
+            filters_changed |= codex_session_filter(
+                ui,
+                "Provider",
+                &self.codex_session_options.providers,
+                &mut self.codex_thread_filter,
+            );
+            filters_changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.codex_thread_query)
+                        .hint_text("标题或会话 ID")
+                        .desired_width(140.0),
+                )
+                .changed();
+            refresh = ui.small_button("刷新").clicked();
+        });
+        if refresh {
+            self.refresh_codex_model_data();
+        } else if filters_changed {
+            self.load_codex_session_page(0);
+        }
+        if !self.codex_session_error.is_empty() {
+            ui.label(&self.codex_session_error);
+        }
+        let page = self.codex_session_results.index;
+        let pages = self
+            .codex_session_results
+            .matched
+            .div_ceil(codex_threads::PAGE_SIZE);
+        let mut requested_page = page;
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button("全选本页").clicked() {
+                self.codex_thread_selected.extend(
+                    self.codex_session_results
+                        .rows
+                        .iter()
+                        .map(|row| row.id.clone()),
+                );
+            }
+            if ui.small_button("清空").clicked() {
+                self.codex_thread_selected.clear();
+            }
+            if ui
+                .add_enabled(page > 0, egui::Button::new("上一页"))
+                .clicked()
+            {
+                requested_page = page - 1;
+            }
+            if ui
+                .add_enabled(page + 1 < pages, egui::Button::new("下一页"))
+                .clicked()
+            {
+                requested_page = page + 1;
+            }
+        });
+        if requested_page != page {
+            self.load_codex_session_page(requested_page);
+        }
+        ui.label(format!(
+            "已选 {} 条 · 匹配 {}/{} 条 · 第 {}/{} 页",
+            self.codex_thread_selected.len(),
+            self.codex_session_results.matched,
+            self.codex_session_options.total,
+            if pages == 0 {
+                0
+            } else {
+                self.codex_session_results.index + 1
+            },
+            pages,
+        ));
+        for row in &self.codex_session_results.rows {
+            let mut selected = self.codex_thread_selected.contains(&row.id);
+            let name = if row.title.is_empty() {
+                &row.id
+            } else {
+                &row.title
+            };
+            let project = if row.project.is_empty() {
+                "无工程"
+            } else {
+                &row.project
+            };
+            let title = format!("{project} · {name} · {} / {}", row.provider, row.model);
+            if ui
+                .checkbox(&mut selected, title)
+                .on_hover_text(&row.updated)
+                .changed()
+            {
+                if selected {
+                    self.codex_thread_selected.insert(row.id.clone());
+                } else {
+                    self.codex_thread_selected.remove(&row.id);
+                }
+            }
         }
     }
 
@@ -3642,80 +3036,278 @@ impl LauncherApp {
         }
     }
 
-    fn refresh_codex_model_templates(&mut self) {
-        self.codex_model_templates = codex_model::ModelKind::ALL
-            .iter()
-            .copied()
-            .map(codex_model::inspect_template)
-            .collect();
-        self.refresh_codex_model_snapshots();
+    fn save_codex_model_effort_options(
+        &mut self,
+        target: &mut codex_model::SwitchTarget,
+        model_name: &str,
+        raw_options: &str,
+    ) -> bool {
+        let options = match parse_codex_model_effort_options(raw_options) {
+            Ok(options) => options,
+            Err(error) => {
+                self.status = error;
+                return false;
+            }
+        };
+        let mut models = if target.settings.catalog_json.trim().is_empty() {
+            match codex_model::target_catalog(&self.codex_session_path, target)
+                .as_deref()
+                .map(codex_model::read_catalog)
+                .transpose()
+            {
+                Ok(Some(models)) => models,
+                Ok(None) => {
+                    self.status = "读取模型目录失败：没有可用的模型目录".into();
+                    return false;
+                }
+                Err(error) => {
+                    self.status = format!("读取模型目录失败：{error}");
+                    return false;
+                }
+            }
+        } else {
+            match codex_model::read_catalog_json(&target.settings.catalog_json) {
+                Ok(models) => models,
+                Err(error) => {
+                    self.status = format!("读取模型目录失败：{error}");
+                    return false;
+                }
+            }
+        };
+        let Some(model) = models.iter_mut().find(|model| model.name == model_name) else {
+            self.status = "模型目录中找不到当前模型".into();
+            return false;
+        };
+
+        let old_settings = target.settings.clone();
+        model.efforts = options.clone();
+        if !options.contains(&model.default_effort) {
+            model.default_effort = options[0].clone();
+        }
+        target.settings.catalog_json = match codex_model::encode_catalog(&models) {
+            Ok(catalog_json) => catalog_json,
+            Err(error) => {
+                self.status = error;
+                return false;
+            }
+        };
+        target.settings.model_effort_options.insert(model_name.to_owned(), options.clone());
+        if !options.contains(&target.settings.effort) && target.settings.model == model_name {
+            target.settings.effort = options[0].clone();
+        }
+
+        if self.save_codex_endpoint(target) {
+            self.status = format!("已保存 {} 的推理档位列表", model_name);
+            true
+        } else {
+            target.settings = old_settings;
+            false
+        }
     }
 
-    /// 重新扫描「与当前端点不一致」的旧会话，供用户勾选随下次切换一起迁移
-    fn refresh_codex_thread_candidates(&mut self) {
-        let configured = self.config_mgr.data.global.codex_config_path.clone();
-        let path = codex_model::resolve_config_path(&configured);
-        let target = self.codex_thread_target.unwrap_or_else(|| {
-            match self.codex_model_active {
-                Some(codex_model::ModelKind::Gpt) => codex_model::ModelKind::Deepseek,
-                _ => codex_model::ModelKind::Gpt,
+    fn save_codex_endpoint(&mut self, target: &codex_model::SwitchTarget) -> bool {
+        match self.save_codex_endpoint_for_result(target) {
+            Ok(()) => true,
+            Err(error) => {
+                self.status = format!("❌ 保存端点配置失败：{error}");
+                false
+            }
+        }
+    }
+
+    fn save_codex_endpoint_for_result(&mut self, target: &codex_model::SwitchTarget) -> Result<(), String> {
+        let effective_url = if target.settings.base_url.trim().is_empty() {
+            target.settings.imported_base_url.trim()
+        } else {
+            target.settings.base_url.trim()
+        };
+        if effective_url.is_empty() {
+            return Err("请填写端点地址".into());
+        }
+        codex_model::validate_endpoint_url(effective_url)?;
+        let provider = target.endpoint.provider.clone();
+        let global = &mut self.config_mgr.data.global;
+        let path = &self.codex_session_path;
+        let current = codex_model::current_provider(path);
+        let mut settings = target.settings.clone();
+        if settings.base_url.trim().is_empty() {
+            settings.base_url = settings.imported_base_url.trim().to_owned();
+        }
+        let previous_url = global.codex_endpoints.get(&provider).map(|saved| {
+            if saved.base_url.trim().is_empty() {
+                saved.imported_base_url.trim()
+            } else {
+                saved.base_url.trim()
             }
         });
-        self.codex_thread_candidates =
-            codex_threads::list_not_on_target(&path, target.provider_key());
+        if previous_url.is_some_and(|previous| previous != settings.base_url.trim()) {
+            codex_model::invalidate_catalog(&mut settings);
+        }
+        if !settings.model.is_empty() && !settings.effort.is_empty() {
+            settings.model_efforts.insert(settings.model.clone(), settings.effort.clone());
+        }
+        let old_settings = global.codex_endpoints.insert(provider.clone(), settings);
+        let seed_current = !current.is_empty()
+            && !current.eq_ignore_ascii_case(&provider)
+            && !global.codex_endpoints.contains_key(&current);
+        if seed_current {
+            let settings = codex_model::endpoint_settings(global, path, &current);
+            global.codex_endpoints.insert(current.clone(), settings);
+        }
+        if let Err(error) = self.config_mgr.save() {
+            let stored = &mut self.config_mgr.data.global.codex_endpoints;
+            if let Some(old) = old_settings {
+                stored.insert(provider, old);
+            } else {
+                stored.remove(&provider);
+            }
+            if seed_current {
+                stored.remove(&current);
+            }
+            return Err(format!("{error}"));
+        }
+        Ok(())
+    }
 
-        // 勾选项里已经不存在的 id 清掉，避免计数虚高
-        let alive: std::collections::HashSet<String> = self
-            .codex_thread_candidates
-            .iter()
-            .map(|t| t.id.clone())
-            .collect();
-        self.codex_thread_selected.retain(|id| alive.contains(id));
-        if self.codex_thread_selected.is_empty() {
-            for t in self.codex_thread_candidates.iter().take(10) {
-                self.codex_thread_selected.insert(t.id.clone());
+    fn load_codex_session_page(&mut self, index: usize) {
+        match codex_threads::session_page(
+            &self.codex_session_path,
+            &self.codex_thread_filter,
+            &self.codex_thread_project,
+            &self.codex_thread_query,
+            index,
+        ) {
+            Ok(page) => {
+                self.codex_session_results = page;
+                self.codex_session_error.clear();
+            }
+            Err(error) => {
+                self.codex_session_results = Default::default();
+                self.codex_session_error = error;
             }
         }
     }
 
-    /// 重新读取切换前快照列表（只在进入页签、点刷新、操作完成后调用）
-    fn refresh_codex_model_snapshots(&mut self) {
+    fn refresh_codex_model_data(&mut self) {
+        let path = codex_model::resolve_config_path(&self.config_mgr.data.global.codex_config_path);
+        let path_changed = path != self.codex_session_path;
+        self.codex_session_path.clone_from(&path);
+        if path_changed {
+            self.codex_thread_selected.clear();
+            self.codex_thread_filter.clear();
+            self.codex_thread_project.clear();
+            self.codex_thread_query.clear();
+            self.codex_endpoint_draft = None;
+            self.codex_acc_catalog = None;
+        }
+        codex_model::capture_provider_addresses(&path, &mut self.config_mgr.data.global);
+        self.codex_endpoints = self.codex_available_endpoints(&path);
+        let current = codex_model::current_provider(&path);
+        self.codex_acc_catalog = codex_model::acc_catalog_cache(&path);
+        let available = |provider: &str| {
+            self.codex_endpoints
+                .iter()
+                .find(|item| item.provider.eq_ignore_ascii_case(provider))
+        };
+        if self
+            .codex_endpoint_draft
+            .as_ref()
+            .is_none_or(|draft| available(&draft.endpoint.provider).is_none())
+        {
+            let endpoint = available(&current)
+                .unwrap_or(&self.codex_endpoints[0])
+                .clone();
+            let settings = codex_model::endpoint_settings(
+                &self.config_mgr.data.global,
+                &path,
+                &endpoint.provider,
+            );
+            self.codex_endpoint_effort_text = settings.efforts.join(", ");
+            self.codex_endpoint_draft = Some(codex_model::SwitchTarget {
+                endpoint,
+                settings,
+                available_efforts: None,
+            });
+        }
         let root = codex_model::snapshot_root(&self.codex_backup_dir());
         self.codex_model_snapshots = codex_model::list_snapshots(&root);
-        self.refresh_codex_model_active();
-        self.refresh_codex_thread_candidates();
+        match codex_threads::session_options(&path).and_then(|options| {
+            codex_threads::matching_selection(&path, &self.codex_thread_selected, "", "", "")
+                .map(|selection| (options, selection))
+        }) {
+            Ok((options, selection)) => {
+                self.codex_session_options = options;
+                self.codex_thread_selected = selection;
+                let index = if path_changed {
+                    0
+                } else {
+                    self.codex_session_results.index
+                };
+                self.load_codex_session_page(index);
+            }
+            Err(error) => {
+                self.codex_session_options = Default::default();
+                self.codex_session_results = Default::default();
+                self.codex_session_error = error;
+            }
+        }
     }
 
-    /// 判断当前配置已处于哪个端点，供卡片禁用「重复切换」
-    fn refresh_codex_model_active(&mut self) {
-        let path = self.config_mgr.data.global.codex_config_path.clone();
-        self.codex_model_active = codex_model::ModelKind::ALL
-            .iter()
-            .copied()
-            .find(|k| codex_model::is_already_active(&path, *k));
+    fn codex_available_endpoints(&self, path: &std::path::Path) -> Vec<codex_model::Endpoint> {
+        let mut endpoints = codex_model::endpoints(path);
+        for (provider, settings) in &self.config_mgr.data.global.codex_endpoints {
+            if let Some(endpoint) = endpoints.iter_mut().find(|item| &item.provider == provider) {
+                if !settings.name.is_empty() {
+                    endpoint.label.clone_from(&settings.name);
+                }
+            } else if !settings.base_url.is_empty() || !settings.imported_base_url.is_empty() {
+                endpoints.push(codex_model::Endpoint {
+                    provider: provider.clone(),
+                    label: if settings.name.is_empty() { provider.clone() } else { settings.name.clone() },
+                });
+            }
+        }
+        endpoints
     }
 
-    fn start_codex_model(&mut self, kind: codex_model::ModelKind, ctx: &egui::Context) {
-        if self.codex_model_running || self.codex_running {
+    fn start_codex_model(
+        &mut self,
+        target: codex_model::SwitchTarget,
+        config_path: String,
+        migrate_ids: Vec<String>,
+        key_id: Option<String>,
+        ctx: &egui::Context,
+    ) {
+        if self.codex_model_running {
             return;
         }
 
-        // 双保险：界面按钮已禁用，这里再拦一次，避免状态过期时重复关闭/重启
-        if codex_model::is_already_active(
-            &self.config_mgr.data.global.codex_config_path,
-            kind,
-        ) {
-            self.status = format!("当前已是 {}，无需切换", kind.label());
-            self.refresh_codex_model_active();
-            return;
+        let url = if target.settings.base_url.trim().is_empty() {
+            &target.settings.imported_base_url
+        } else {
+            &target.settings.base_url
+        };
+        if !url.trim().is_empty() {
+            if let Err(error) = codex_model::validate_endpoint_url(url) {
+                self.status = format!("❌ {error}");
+                return;
+            }
         }
 
         let backup_dir = std::path::Path::new(&self.config_mgr.config_path)
             .parent()
             .map(|p| p.join("backup"))
             .unwrap_or_else(|| std::path::PathBuf::from("backup"));
-        let config_path = self.config_mgr.data.global.codex_config_path.clone();
-        let deepseek_key = self.config_mgr.data.global.codex_deepseek_key.clone();
+        let provider = target.endpoint.provider.clone();
+        let auth_path = codex::resolve_auth_path(&self.config_mgr.data.global.codex_auth_path);
+        let managed_key = key_id.as_ref().and_then(|id| {
+            self.config_mgr.data.global.codex_provider_keys.get(&provider)?.keys.get(id)
+                .map(|entry| zeroize::Zeroizing::new(entry.key.clone()))
+        });
+        let Some(managed_key) = managed_key else {
+            self.status = if key_id.is_some() { "所选 Key 已移除，请重新选择".into() } else { "请先为此端点选择一个 Key".into() };
+            return;
+        };
         let process_name = self.config_mgr.data.global.codex_process_name.clone();
         let app_id = self.config_mgr.data.global.codex_app_id.clone();
         let vault_key = match self.config_mgr.vault_key() {
@@ -3729,31 +3321,27 @@ impl LauncherApp {
         let (tx, rx) = std::sync::mpsc::channel::<codex_model::Event>();
         self.codex_model_rx = Some(rx);
         self.codex_model_running = true;
+        self.codex_running_target = Some(target.clone());
+        self.codex_applied_key = None;
         self.codex_model_log.clear();
         self.codex_model_log
-            .push(format!("开始切换到 {} 模型…", kind.label()));
-        let migrate_ids: Vec<String> = {
-            let target = self.codex_thread_target.unwrap_or(kind);
-            if target == kind {
-                self.codex_thread_selected.iter().cloned().collect()
-            } else {
-                self.codex_model_log.push(format!(
-                    "⚠ 迁移目标选的是 {}，本次切换是 {}，已跳过会话迁移",
-                    target.label(),
-                    kind.label()
-                ));
-                Vec::new()
-            }
-        };
+            .push(format!("开始切换到 {} 模型…", target.endpoint.label));
 
+        let status_endpoint = target.endpoint.label.clone();
+        let status_model = target.settings.model.clone();
+        let status_effort = target.settings.effort.clone();
         std::thread::spawn(move || {
             let mut send = |msg: String| {
                 let _ = tx.send(codex_model::Event::Log(msg));
             };
-            let outcome = codex_model::run_switch(
-                kind,
+            let managed = codex_model::ManagedAuth {
+                key: &managed_key,
+                auth_path: &auth_path,
+            };
+            let outcome = codex_model::run_endpoint_switch(
+                &target,
                 &config_path,
-                &deepseek_key,
+                managed,
                 &vault_key,
                 &process_name,
                 &app_id,
@@ -3761,33 +3349,25 @@ impl LauncherApp {
                 &migrate_ids,
                 &mut send,
             );
+            if outcome.success && outcome.launch_ok {
+                if let Some(id) = key_id {
+                    let _ = tx.send(codex_model::Event::KeyApplied { provider, id });
+                }
+            }
             let _ = tx.send(codex_model::Event::Done(outcome));
         });
 
-        self.status = format!("正在切换到 {} 模型…", kind.label());
+        self.status = format!(
+            "正在切换到 {} / {}（{}）…",
+            status_endpoint, status_model, status_effort
+        );
         ctx.request_repaint();
     }
 
-    /// 还原到某一次「换模型」之前的配置
-    fn start_codex_model_restore(&mut self, stamp: &str, ctx: &egui::Context) {
-        if self.codex_model_running || self.codex_running {
+    fn start_codex_model_recovery(&mut self, config_path: String, ctx: &egui::Context) {
+        if self.codex_model_running {
             return;
         }
-
-        let backup_dir = self.codex_backup_dir();
-        let Some(snapshot) = self
-            .codex_model_snapshots
-            .iter()
-            .find(|s| s.stamp == stamp)
-            .cloned()
-        else {
-            self.status = format!("❌ 找不到 {} 的备份，请刷新后重试", stamp);
-            return;
-        };
-
-        let config_path = self.config_mgr.data.global.codex_config_path.clone();
-        let process_name = self.config_mgr.data.global.codex_process_name.clone();
-        let app_id = self.config_mgr.data.global.codex_app_id.clone();
         let vault_key = match self.config_mgr.vault_key() {
             Ok(key) => key,
             Err(error) => {
@@ -3795,31 +3375,25 @@ impl LauncherApp {
                 return;
             }
         };
-
-        let (tx, rx) = std::sync::mpsc::channel::<codex_model::Event>();
+        let process_name = self.config_mgr.data.global.codex_process_name.clone();
+        let app_id = self.config_mgr.data.global.codex_app_id.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
         self.codex_model_rx = Some(rx);
         self.codex_model_running = true;
         self.codex_model_log.clear();
-        self.codex_model_log
-            .push(format!("开始还原 {} 的配置…", stamp));
-
+        self.status = "正在恢复上次切换…".into();
         std::thread::spawn(move || {
-            let mut send = |msg: String| {
-                let _ = tx.send(codex_model::Event::Log(msg));
-            };
-            let outcome = codex_model::run_restore_snapshot(
-                &snapshot.dir,
+            let outcome = codex_model::run_pending_recovery(
                 &config_path,
                 &process_name,
                 &app_id,
-                &backup_dir,
                 &vault_key,
-                &mut send,
+                &mut |line| {
+                    let _ = tx.send(codex_model::Event::Log(line));
+                },
             );
             let _ = tx.send(codex_model::Event::Done(outcome));
         });
-
-        self.status = format!("正在还原 {} 的配置…", stamp);
         ctx.request_repaint();
     }
 
@@ -3847,6 +3421,9 @@ impl LauncherApp {
         for ev in events {
             match ev {
                 codex_model::Event::Log(msg) => self.codex_model_log.push(msg),
+                codex_model::Event::KeyApplied { provider, id } => {
+                    self.codex_applied_key = Some((provider, id));
+                }
                 codex_model::Event::Done(outcome) => finished = Some(outcome),
             }
         }
@@ -3854,36 +3431,91 @@ impl LauncherApp {
         if let Some(outcome) = finished {
             self.codex_model_rx = None;
             self.codex_model_running = false;
+            let mut applied_key = self.codex_applied_key.take();
+            let running_target = self.codex_running_target.take();
             self.codex_model_log = outcome.log;
             if outcome.success {
-                self.status = if outcome.restored {
-                    if outcome.launch_ok {
-                        format!("✅ 已还原到 {} 并重启 ChatGPT", outcome.model)
-                    } else {
-                        format!("⚠ 已还原到 {}，但 ChatGPT 启动未确认", outcome.model)
-                    }
+                self.status = if outcome.already_running {
+                    format!("✅ {} 已在运行", outcome.model)
+                } else if outcome.restored {
+                    format!(
+                        "{}已还原到 {}，撤销 {} 条会话迁移",
+                        if outcome.launch_ok {
+                            "✅ "
+                        } else {
+                            "⚠ 启动未确认。 "
+                        },
+                        outcome.model,
+                        outcome.migrated
+                    )
                 } else if outcome.launch_ok {
-                    format!("✅ 已切换到 {} 模型并重启 ChatGPT", outcome.model)
+                    format!(
+                        "✅ 已使用 {} 启动，迁移 {} 条会话",
+                        outcome.model, outcome.migrated
+                    )
                 } else {
-                    format!("⚠ 已切换到 {} 模型，但 ChatGPT 启动未确认", outcome.model)
+                    format!(
+                        "⚠ 已应用 {}，迁移 {} 条会话，ChatGPT 启动未确认",
+                        outcome.model, outcome.migrated
+                    )
                 };
             } else {
                 let backup_hint = outcome
                     .backup_dir
                     .as_ref()
-                    .map(|d| format!("（切换前备份：{}）", d.display()))
+                    .map(|path| format!("（备份：{}）", path.display()))
                     .unwrap_or_default();
-                self.status = if outcome.restored {
-                    format!("❌ 还原失败，详见执行日志{}", backup_hint)
-                } else {
-                    format!("❌ 换模型失败，详见执行日志{}", backup_hint)
-                };
+                self.status = format!(
+                    "❌ {}失败，详见执行日志{backup_hint}",
+                    if outcome.restored {
+                        "还原"
+                    } else {
+                        "换模型"
+                    }
+                );
             }
             self.codex_model_refresh_current();
-            self.refresh_codex_model_templates();
+            self.refresh_codex_model_data();
+            if outcome.success && outcome.restored {
+                let path = &self.codex_session_path;
+                let provider = codex_model::current_provider(path);
+                let restored_key = if provider == "acc" {
+                    codex::read_current_key(&self.config_mgr.data.global.codex_auth_path).ok()
+                } else {
+                    codex_model::read_active_provider_token(path, &provider)
+                };
+                if let Some(key) = restored_key {
+                    if let Some(id) = self.config_mgr.data.global.codex_provider_keys.get(&provider)
+                        .and_then(|keys| keys.keys.iter().find(|(_, entry)| entry.key == key.as_str()))
+                        .map(|(id, _)| id.clone())
+                    {
+                        applied_key = Some((provider, id));
+                    }
+                }
+            }
+            if outcome.success && !outcome.restored {
+                if let Some(target) = running_target.as_ref() {
+                    if let Err(error) = self.save_codex_endpoint_for_result(target) {
+                        self.status = format!("✅ 已切换并启动，但保存端点偏好失败：{error}");
+                        self.codex_model_log.push(format!("保存端点偏好失败：{error}"));
+                    }
+                }
+            }
+            if let Some((provider, id)) = applied_key {
+                if let Some(keys) = self.config_mgr.data.global.codex_provider_keys.get_mut(&provider) {
+                    keys.selected = id;
+                }
+                self.codex_key_choices.remove(&provider);
+                if let Err(error) = self.config_mgr.save() {
+                    self.codex_model_log.push(format!("保存 Key 选择失败：{error}"));
+                    self.status = "已应用 Key，但保存 Key 选择失败".into();
+                }
+            }
         } else if disconnected {
             self.codex_model_rx = None;
             self.codex_model_running = false;
+            self.codex_applied_key = None;
+            self.codex_running_target = None;
             self.codex_model_log.push("❌ 后台任务异常结束".into());
             self.status = "❌ 后台任务异常结束".into();
         }
@@ -3935,9 +3567,13 @@ impl eframe::App for LauncherApp {
         if self.vault_window_hidden {
             self.vault_window_hidden = false;
             if timeout.is_some_and(|limit| self.vault_last_activity.elapsed() >= limit) {
-                self.lock_vault();
-                self.ui_vault_gate(ctx);
-                return;
+                if self.codex_model_running {
+                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                } else {
+                    self.lock_vault();
+                    self.ui_vault_gate(ctx);
+                    return;
+                }
             }
         }
 
@@ -3960,7 +3596,7 @@ impl eframe::App for LauncherApp {
         if let Some(timeout) = timeout {
             let elapsed = self.vault_last_activity.elapsed();
             if elapsed >= timeout {
-                if self.codex_running || self.codex_model_running {
+                if self.codex_model_running {
                     ctx.request_repaint_after(std::time::Duration::from_secs(1));
                 } else {
                     self.lock_vault();
@@ -4008,10 +3644,9 @@ impl eframe::App for LauncherApp {
         }
 
         // ── Codex 后台任务事件 ─────────────────────────────────────────────
-        self.poll_codex_events(ctx);
         self.poll_codex_model_events(ctx);
 
-        // 「Codex 换模型」已下线：即使有残留状态也强制回到配置页
+        // 功能开关关闭时强制回到配置页
         if !ENABLE_CODEX_MODEL && self.active_tab == AppTab::CodexModel {
             self.active_tab = AppTab::ConfigManager;
         }
@@ -4035,13 +3670,11 @@ impl eframe::App for LauncherApp {
                         let menu = Menu::new();
                         let item_show = MenuItem::new("显示界面", true, None);
                         let item_keychain = MenuItem::new("密码助手", true, None);
-                        let item_codex = MenuItem::new("Codex 换 Key", true, None);
                         let item_codex_model = MenuItem::new("Codex 换模型", true, None);
                         let item_quit = MenuItem::new("退出", true, None);
                         let _ = menu.append(&item_show);
                         let _ = menu.append(&PredefinedMenuItem::separator());
                         let _ = menu.append(&item_keychain);
-                        let _ = menu.append(&item_codex);
                         if ENABLE_CODEX_MODEL {
                             let _ = menu.append(&item_codex_model);
                         }
@@ -4050,7 +3683,6 @@ impl eframe::App for LauncherApp {
 
                         let show_id = item_show.id().clone();
                         let keychain_id = item_keychain.id().clone();
-                        let codex_id = item_codex.id().clone();
                         let codex_model_id = item_codex_model.id().clone();
                         let quit_id = item_quit.id().clone();
 
@@ -4092,12 +3724,6 @@ impl eframe::App for LauncherApp {
                                     ShowWindow(hwnd_val2, SW_SHOW);
                                     SetForegroundWindow(hwnd_val2);
                                 }
-                            } else if event.id == codex_id {
-                                tab_flag.store(2, Ordering::Relaxed);
-                                unsafe {
-                                    ShowWindow(hwnd_val2, SW_SHOW);
-                                    SetForegroundWindow(hwnd_val2);
-                                }
                             } else if event.id == codex_model_id {
                                 tab_flag.store(3, Ordering::Relaxed);
                                 unsafe {
@@ -4105,9 +3731,13 @@ impl eframe::App for LauncherApp {
                                     SetForegroundWindow(hwnd_val2);
                                 }
                             } else if event.id == quit_id {
-                                // 设标志 + 显示窗口唤醒事件循环，由 update() 正常 drop 托盘图标
+                                // 隐藏窗口时 egui 不再执行更新帧。先唤醒窗口，再投递关闭消息，
+                                // 让主线程及时处理 tray_quit 并释放托盘图标。
                                 quit_flag.store(true, Ordering::Relaxed);
-                                unsafe { ShowWindow(hwnd_val2, SW_SHOW); }
+                                unsafe {
+                                    ShowWindow(hwnd_val2, SW_SHOW);
+                                    PostMessageW(hwnd_val2, WM_CLOSE, 0, 0);
+                                }
                             }
                         }));
 
@@ -4142,13 +3772,11 @@ impl eframe::App for LauncherApp {
                     let menu = Menu::new();
                     let item_show = MenuItem::new("显示主窗口", true, None);
                     let item_keychain = MenuItem::new("密码助手", true, None);
-                    let item_codex = MenuItem::new("Codex 换 Key", true, None);
                     let item_codex_model = MenuItem::new("Codex 换模型", true, None);
                     let item_quit = MenuItem::new("退出 zysAITools", true, None);
                     let _ = menu.append(&item_show);
                     let _ = menu.append(&PredefinedMenuItem::separator());
                     let _ = menu.append(&item_keychain);
-                    let _ = menu.append(&item_codex);
                     if ENABLE_CODEX_MODEL {
                         let _ = menu.append(&item_codex_model);
                     }
@@ -4157,7 +3785,6 @@ impl eframe::App for LauncherApp {
 
                     let show_id = item_show.id().clone();
                     let keychain_id = item_keychain.id().clone();
-                    let codex_id = item_codex.id().clone();
                     let codex_model_id = item_codex_model.id().clone();
                     let quit_id = item_quit.id().clone();
                     let ctx = ctx.clone();
@@ -4172,10 +3799,6 @@ impl eframe::App for LauncherApp {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                             } else if event.id == keychain_id {
                                 tab_flag.store(1, Ordering::Relaxed);
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                            } else if event.id == codex_id {
-                                tab_flag.store(2, Ordering::Relaxed);
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                             } else if event.id == codex_model_id {
@@ -4213,7 +3836,6 @@ impl eframe::App for LauncherApp {
         #[cfg(any(windows, target_os = "macos"))]
         match self.tray_switch_tab.swap(0, Ordering::Relaxed) {
             1 => self.active_tab = AppTab::Keychain,
-            2 => self.active_tab = AppTab::Codex,
             3 => self.active_tab = AppTab::CodexModel,
             _ => {}
         }
@@ -4221,13 +3843,19 @@ impl eframe::App for LauncherApp {
         // ── 托盘"退出"：drop 托盘图标后正常关闭窗口 ──────────────────
         #[cfg(windows)]
         if self.tray_quit.load(Ordering::Relaxed) {
-            self.tray_icon.take(); // Drop → 移除托盘图标
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if defer_tray_exit(self.codex_model_running) {
+                self.status = "正在完成切换，操作结束后退出".into();
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+            } else {
+                self.tray_icon.take();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
 
         // ── 拦截关闭按钮 → 隐藏到托盘 ─────────────────────────────────────
         #[cfg(windows)]
-        if ctx.input(|i| i.viewport().close_requested()) && self.tray_icon.is_some() {
+        if ctx.input(|i| i.viewport().close_requested()) && self.tray_icon.is_some() && !self.tray_quit.load(Ordering::Relaxed) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.vault_last_activity = std::time::Instant::now();
             unsafe { ShowWindow(self.hwnd, SW_HIDE); }
@@ -4268,16 +3896,11 @@ impl eframe::App for LauncherApp {
                             AppTab::Keychain,
                             egui::RichText::new("密码助手").text_style(egui::TextStyle::Body),
                         );
-                        ui.selectable_value(
-                            &mut self.active_tab,
-                            AppTab::Codex,
-                            egui::RichText::new("Codex 换 Key").text_style(egui::TextStyle::Body),
-                        );
                         if ENABLE_CODEX_MODEL {
                             ui.selectable_value(
                                 &mut self.active_tab,
                                 AppTab::CodexModel,
-                                egui::RichText::new("Codex 换模型").text_style(egui::TextStyle::Body),
+                                egui::RichText::new("Codex 模型").text_style(egui::TextStyle::Body),
                             );
                         }
                         ui.selectable_value(
@@ -4795,9 +4418,6 @@ impl eframe::App for LauncherApp {
         AppTab::Keychain => {
             self.ui_keychain(ctx);
         }
-        AppTab::Codex => {
-            self.ui_codex(ctx);
-        }
         AppTab::CodexModel => {
             self.ui_codex_model(ctx);
         }
@@ -4866,6 +4486,84 @@ fn form_to_cfg(form: &EditForm) -> config::Config {
 }
 
 /// 应用数据目录；首次运行时把旧版本目录整体迁移过来，避免升级后配置丢失。
+fn codex_session_filter(
+    ui: &mut egui::Ui,
+    label: &str,
+    values: &[String],
+    selected: &mut String,
+) -> bool {
+    let previous = selected.clone();
+    ui.label(label);
+    egui::ComboBox::from_id_salt(("codex_session_filter", label))
+        .selected_text(if selected.is_empty() {
+            "全部"
+        } else {
+            selected.as_str()
+        })
+        .show_ui(ui, |ui| {
+            ui.selectable_value(selected, String::new(), "全部");
+            for value in values {
+                ui.selectable_value(selected, value.clone(), value);
+            }
+        });
+    *selected != previous
+}
+
+fn normalize_codex_endpoint_inputs(
+    id: &str,
+    url: &str,
+    existing_ids: &[String],
+) -> Result<(String, String), String> {
+    let display_name = id.trim();
+    if display_name.is_empty() {
+        return Err("请输入端点 ID".into());
+    }
+
+    let id = display_name.to_ascii_lowercase();
+    if !id.bytes().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+    }) {
+        return Err("端点 ID 只能包含英文字母、数字、连字符和下划线".into());
+    }
+    if ["openai", "ollama", "lmstudio", "amazon-bedrock", "gcp"].contains(&id.as_str()) {
+        return Err("这个 ID 是 Codex 内置端点名称，请换一个 ID".into());
+    }
+    if existing_ids.iter().any(|existing| existing.eq_ignore_ascii_case(&id)) {
+        return Err(format!("端点 ID「{display_name}」已存在"));
+    }
+
+    let url = url.trim().to_owned();
+    codex_model::validate_endpoint_url(&url)?;
+    Ok((id, url))
+}
+
+fn parse_codex_model_effort_options(raw: &str) -> Result<Vec<String>, String> {
+    let mut options = Vec::new();
+    for option in raw.split([',', '，', ';', '；']) {
+        let option = option.trim();
+        if option.is_empty() {
+            continue;
+        }
+        if !option.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+        }) {
+            return Err("推理档位只能包含英文字母、数字、连字符和下划线".into());
+        }
+        if !options.iter().any(|existing| existing == option) {
+            options.push(option.to_owned());
+        }
+    }
+    if options.is_empty() {
+        return Err("至少保留一个推理档位".into());
+    }
+    Ok(options)
+}
+
+#[cfg(windows)]
+fn defer_tray_exit(model_running: bool) -> bool {
+    model_running
+}
+
 fn app_data_dir() -> Option<std::path::PathBuf> {
     let base = dirs::config_dir()?;
     Some(migrate_app_data_dir(&base))
@@ -5501,6 +5199,24 @@ mod ui_smoke_tests {
     use super::*;
 
     #[test]
+    fn custom_endpoint_inputs_normalize_names_and_report_validation_errors() {
+        let no_endpoints = Vec::new();
+        assert_eq!(
+            normalize_codex_endpoint_inputs("Kimi", " https://api.moonshot.cn/v1 ", &no_endpoints)
+                .unwrap(),
+            ("kimi".into(), "https://api.moonshot.cn/v1".into())
+        );
+
+        let existing = vec!["kimi".to_owned()];
+        assert!(normalize_codex_endpoint_inputs("KIMI", "https://api.moonshot.cn/v1", &existing)
+            .unwrap_err().contains("已存在"));
+        assert!(normalize_codex_endpoint_inputs("openai", "https://api.example.com/v1", &no_endpoints)
+            .unwrap_err().contains("内置端点"));
+        assert!(normalize_codex_endpoint_inputs("qwen", "api.example.com/v1", &no_endpoints)
+            .unwrap_err().contains("端点地址"));
+    }
+
+    #[test]
     fn migrates_zys_ai_legacy_data_directory() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -5645,6 +5361,46 @@ mod ui_smoke_tests {
             idle_lock_timeout(Some(u32::MAX)),
             Some(std::time::Duration::from_secs(1440 * 60))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_exit_waits_for_model_switch_worker() {
+        assert!(defer_tray_exit(true));
+        assert!(!defer_tray_exit(false));
+    }
+
+
+    #[test]
+    fn refreshing_codex_sessions_never_creates_a_selection() {
+        let mut app = LauncherApp::new();
+        let dir =
+            std::env::temp_dir().join(format!("codex-checkbox-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        app.config_mgr.data.global.codex_config_path = path.to_string_lossy().into_owned();
+        let db = rusqlite::Connection::open(codex_threads::db_path(&path)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE projects(id TEXT, name TEXT);
+             CREATE TABLE threads(id TEXT, title TEXT, first_user_message TEXT, cwd TEXT,
+                                  model_provider TEXT, model TEXT, updated_at INTEGER, project_id TEXT, archived INTEGER);
+             INSERT INTO threads VALUES ('s','test','','','acc','model',1,NULL,0);",
+        ).unwrap();
+        app.refresh_codex_model_data();
+        assert_eq!(app.codex_session_results.matched, 1);
+        assert!(app.codex_thread_selected.is_empty());
+        app.codex_thread_selected.insert("s".into());
+        app.refresh_codex_model_data();
+        assert!(app.codex_thread_selected.contains("s"));
+        app.codex_thread_selected.clear();
+        app.refresh_codex_model_data();
+        assert!(app.codex_thread_selected.is_empty());
+        app.codex_thread_selected.insert("s".into());
+        db.execute("UPDATE threads SET archived = 1", []).unwrap();
+        app.refresh_codex_model_data();
+        assert!(app.codex_thread_selected.is_empty());
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

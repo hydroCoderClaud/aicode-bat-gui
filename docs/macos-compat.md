@@ -17,10 +17,10 @@
 | 配置管理 / 密码助手 / 备份 | ✅ 纯 `std::fs` + serde，路径走 `dirs::config_dir()`，逻辑与 Windows 一致 |
 | 启动 Claude Code | ✅ 走 `.command` + `open -a Terminal`，逻辑完整 |
 | 系统托盘 | ✅ `tray-icon` 创建 macOS 菜单栏状态图标；关闭窗口隐藏，菜单可恢复、切页或退出 |
-| Codex 换 Key / 换模型 / 还原 | ❌ 进程控制是 Win32 + `tasklist`/`taskkill`/PowerShell，非 Windows 直接中止并提示「仅支持 Windows」 |
+| Codex 端点 Key / 模型切换 | 代码含 macOS 进程控制分支，Key 统一走应用加密配置与 `config.toml`/`auth.json`，不再使用钥匙串助手。桌面启动和实际请求仍待真机验收 |
 | Finder 右键 | ❌ 已移除（原 Automator Services 实现整段删除，见 §3.4） |
 
-一句话：配置、密码、启动 CLI 与菜单栏常驻可用；Codex 两条功能和 Finder 右键在 macOS 上仍不可用。
+打包脚本只打包 `zysAITools` 主程序，不再附带凭据助手。以下与早期进程控制有关的记录保留作历史参考。
 
 ---
 
@@ -99,7 +99,7 @@ warning: `aicode-bat-gui` (bin "aicode-bat-gui") generated 13 warnings
 
 需在 macOS 真机确认状态栏图标呈现、隐藏后的恢复以及菜单退出流程；`cargo check` 只能验证编译。
 
-### 3.2 Codex 换 Key / 换模型 / 还原（不可用）
+### 3.2 Codex 换 Key / 换模型（不可用）
 
 非 Windows 上三条主流程都会在开头打一行日志然后返回：
 

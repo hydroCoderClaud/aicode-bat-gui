@@ -6,7 +6,7 @@
 //!
 //! 关键约束（均已实测）：
 //! - 必须在 ChatGPT 关闭时写库，否则可能被客户端覆盖；
-//! - 只改 `model` / `model_provider`，**不要动 `reasoning_effort`**（会被客户端改写）；
+//! - 迁移时同步写入 `model` / `model_provider` / `reasoning_effort`，让会话与目标端点使用同一档位；
 //! - 写库前先做一致性备份（SQLite backup API，能正确处理 WAL）。
 
 use std::path::{Path, PathBuf};
@@ -28,64 +28,178 @@ pub fn db_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name("state_5.sqlite")
 }
 
-/// 列出「尚未处于目标端点」的会话（排除已归档）。
-///
-/// 过滤依据是**未来目标**而不是当前 config：已经在目标端点上的会话无需迁移，
-/// 其余（包括当前端点的会话）都是可迁移候选。
-///
-/// 只读；应用运行时也可以安全调用。数据库不存在或没有 `threads` 表时返回空列表。
-pub fn list_not_on_target(config_path: &Path, target_provider: &str) -> Vec<ThreadEntry> {
-    let db = db_path(config_path);
-    let Ok(conn) = rusqlite::Connection::open_with_flags(
-        &db,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
-        return Vec::new();
-    };
+const SESSION_ROWS: &str = "
+    WITH sessions AS (
+        SELECT t.id, COALESCE(NULLIF(t.title, ''), NULLIF(t.first_user_message, ''), '') AS title,
+               COALESCE(NULLIF(TRIM(p.name), ''), project_folder(t.cwd)) AS project,
+               COALESCE(t.model_provider, '') AS provider, COALESCE(t.model, '') AS model,
+               COALESCE(datetime(t.updated_at, 'unixepoch', 'localtime'), '') AS updated,
+               t.updated_at AS timestamp
+          FROM threads t LEFT JOIN projects p ON p.id = t.project_id
+         WHERE t.archived = 0
+    )";
+const SESSION_FILTER: &str = "WHERE (?1 = '' OR provider = ?1 COLLATE NOCASE)
+    AND (?2 = '' OR project = ?2)
+    AND (?3 = '' OR instr(title, ?3) > 0 OR instr(id, ?3) > 0)";
+pub const PAGE_SIZE: usize = 10;
 
-    let sql = "SELECT t.id,
-                      COALESCE(NULLIF(t.title, ''), NULLIF(t.first_user_message, ''), ''),
-                      COALESCE(p.name, ''),
-                      COALESCE(t.cwd, ''),
-                      COALESCE(t.model_provider, ''),
-                      COALESCE(t.model, ''),
-                      datetime(t.updated_at, 'unixepoch', 'localtime')
-                 FROM threads t
-                 LEFT JOIN projects p ON p.id = t.project_id
-                WHERE t.archived = 0
-                  AND LOWER(COALESCE(t.model_provider, '')) <> LOWER(?1)
-                ORDER BY t.updated_at DESC
-                LIMIT 5000";
-    let mut stmt = match conn.prepare(sql) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
-    let rows = stmt.query_map([target_provider], |r| {
-        let project: String = {
-            let name: String = r.get(2)?;
-            let cwd: String = r.get(3)?;
-            if name.trim().is_empty() {
-                cwd.rsplit(['\\', '/'])
-                    .find(|s| !s.is_empty())
-                    .unwrap_or("")
-                    .to_string()
-            } else {
-                name
-            }
-        };
-        Ok(ThreadEntry {
-            id: r.get(0)?,
-            title: r.get(1)?,
-            project,
-            provider: r.get(4)?,
-            model: r.get(5)?,
-            updated: r.get(6)?,
-        })
-    });
-    match rows {
-        Ok(it) => it.filter_map(Result::ok).collect(),
-        Err(_) => Vec::new(),
+fn read_db(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.create_scalar_function(
+        "project_folder",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let cwd: Option<String> = ctx.get(0)?;
+            Ok(cwd
+                .as_deref()
+                .unwrap_or("")
+                .rsplit(['\\', '/'])
+                .find(|part| !part.is_empty())
+                .unwrap_or("")
+                .to_string())
+        },
+    )?;
+    Ok(conn)
+}
+
+fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadEntry> {
+    Ok(ThreadEntry {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        project: row.get(2)?,
+        provider: row.get(3)?,
+        model: row.get(4)?,
+        updated: row.get(5)?,
+    })
+}
+
+#[derive(Default)]
+pub struct SessionOptions {
+    pub total: usize,
+    pub providers: Vec<String>,
+    pub projects: Vec<String>,
+}
+
+pub fn session_options(config: &Path) -> Result<SessionOptions, String> {
+    let db = db_path(config);
+    if !db.is_file() {
+        return Ok(SessionOptions::default());
     }
+    let read = || -> rusqlite::Result<SessionOptions> {
+        let conn = read_db(&db)?;
+        let distinct = |field: &str| -> rusqlite::Result<Vec<String>> {
+            let mut query = conn.prepare(&format!(
+                "{SESSION_ROWS} SELECT DISTINCT {field} FROM sessions WHERE {field} <> '' ORDER BY {field}"
+            ))?;
+            let result = query.query_map([], |row| row.get(0))?.collect();
+            result
+        };
+        Ok(SessionOptions {
+            total: conn.query_row(
+                "SELECT COUNT(*) FROM threads WHERE archived = 0",
+                [],
+                |row| row.get(0),
+            )?,
+            providers: distinct("provider COLLATE NOCASE")?,
+            projects: distinct("project")?,
+        })
+    };
+    read().map_err(|error| format!("读取会话筛选选项失败：{error}"))
+}
+
+#[derive(Clone, Default)]
+pub struct SessionPage {
+    pub rows: Vec<ThreadEntry>,
+    pub matched: usize,
+    pub index: usize,
+}
+
+pub fn session_page(
+    config: &Path,
+    provider: &str,
+    project: &str,
+    query: &str,
+    index: usize,
+) -> Result<SessionPage, String> {
+    let db = db_path(config);
+    if !db.is_file() {
+        return Ok(SessionPage::default());
+    }
+    let read = || -> rusqlite::Result<SessionPage> {
+        let mut conn = read_db(&db)?;
+        let tx = conn.transaction()?;
+        let matched: usize = tx.query_row(
+            &format!("{SESSION_ROWS} SELECT COUNT(*) FROM sessions {SESSION_FILTER}"),
+            [provider, project, query.trim()],
+            |row| row.get(0),
+        )?;
+        let index = index.min(matched.div_ceil(PAGE_SIZE).saturating_sub(1));
+        let mut stmt = tx.prepare(&format!(
+            "{SESSION_ROWS} SELECT id, title, project, provider, model, updated FROM sessions
+             {SESSION_FILTER} ORDER BY timestamp DESC, id LIMIT ?4 OFFSET ?5"
+        ))?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![
+                    provider,
+                    project,
+                    query.trim(),
+                    PAGE_SIZE,
+                    index * PAGE_SIZE
+                ],
+                session_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(SessionPage {
+            rows,
+            matched,
+            index,
+        })
+    };
+    read().map_err(|error| format!("读取会话列表失败：{error}"))
+}
+
+/// 返回仍未归档且匹配筛选条件的已选 ID，确认框也用于计算隐藏选择数。
+pub fn matching_selection(
+    config: &Path,
+    ids: &std::collections::HashSet<String>,
+    provider: &str,
+    project: &str,
+    query: &str,
+) -> Result<std::collections::HashSet<String>, String> {
+    if ids.is_empty() || !db_path(config).is_file() {
+        return Ok(Default::default());
+    }
+    let read = || -> rusqlite::Result<_> {
+        let conn = read_db(&db_path(config))?;
+        let mut stmt = conn.prepare(&format!(
+            "{SESSION_ROWS} SELECT id FROM sessions {SESSION_FILTER} AND id IN (SELECT value FROM json_each(?4))"
+        ))?;
+        let ids = serde_json::to_string(ids).expect("会话 ID 可表示为 JSON 字符串");
+        let result = stmt
+            .query_map([provider, project, query.trim(), &ids], |row| row.get(0))?
+            .collect();
+        result
+    };
+    read().map_err(|error| format!("校验选中会话失败：{error}"))
+}
+
+#[cfg(test)]
+fn list_not_on_target(config_path: &Path, target_provider: &str) -> Vec<ThreadEntry> {
+    let conn = read_db(&db_path(config_path)).unwrap();
+    let mut stmt = conn
+        .prepare(&format!(
+            "{SESSION_ROWS} SELECT id, title, project, provider, model, updated FROM sessions
+         WHERE provider <> ?1 COLLATE NOCASE ORDER BY timestamp DESC, id"
+        ))
+        .unwrap();
+    stmt.query_map([target_provider], session_row)
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
 }
 
 /// 一致性备份数据库到 `dest`（调用方负责目录与命名）。
@@ -105,8 +219,7 @@ pub fn backup_db(config_path: &Path, dest: &Path) -> Result<(), String> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| format!("打开会话数据库失败：{e}"))?;
-    let mut dst =
-        rusqlite::Connection::open(dest).map_err(|e| format!("创建备份文件失败：{e}"))?;
+    let mut dst = rusqlite::Connection::open(dest).map_err(|e| format!("创建备份文件失败：{e}"))?;
     {
         let backup = rusqlite::backup::Backup::new(&src, &mut dst)
             .map_err(|e| format!("初始化备份失败：{e}"))?;
@@ -117,49 +230,171 @@ pub fn backup_db(config_path: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 把指定会话改成目标 provider / model。返回受影响行数。
-///
-/// 必须在 ChatGPT 关闭后调用。
-pub fn migrate(
-    config_path: &Path,
-    target_provider: &str,
-    target_model: &str,
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ModelFields {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SessionChange {
+    pub id: String,
+    pub before: ModelFields,
+    pub after: ModelFields,
+}
+
+const READ_MODEL: &str =
+    "SELECT model_provider, model, reasoning_effort FROM threads WHERE id = ?1 AND archived = 0";
+
+fn session_model(
+    stmt: &mut rusqlite::Statement<'_>,
+    id: &str,
+) -> rusqlite::Result<Option<ModelFields>> {
+    use rusqlite::OptionalExtension;
+    stmt.query_row([id], |row| {
+        Ok(ModelFields {
+            provider: row.get(0)?,
+            model: row.get(1)?,
+            effort: row.get(2)?,
+        })
+    })
+    .optional()
+}
+
+pub(crate) fn plan_migration(
+    config: &Path,
     ids: &[String],
-) -> Result<usize, String> {
+    target: &ModelFields,
+) -> Result<Vec<SessionChange>, String> {
     if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let read = || -> rusqlite::Result<_> {
+        let conn = read_db(&db_path(config))?;
+        let mut stmt = conn.prepare(READ_MODEL)?;
+        let mut changes = Vec::new();
+        for id in ids {
+            let Some(before) = session_model(&mut stmt, id)? else {
+                continue;
+            };
+            let mut after = target.clone();
+            if after.effort.is_none() {
+                after.effort.clone_from(&before.effort);
+            }
+            if before != after {
+                changes.push(SessionChange {
+                    id: id.clone(),
+                    before,
+                    after,
+                });
+            }
+        }
+        Ok(changes)
+    };
+    read().map_err(|error| format!("读取待迁移会话失败：{error}"))
+}
+
+pub(crate) fn plan_undo(
+    config: &Path,
+    changes: &[SessionChange],
+) -> Result<Vec<SessionChange>, String> {
+    if changes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let read = || -> rusqlite::Result<_> {
+        let conn = read_db(&db_path(config))?;
+        let mut stmt = conn.prepare(READ_MODEL)?;
+        let mut undo = Vec::new();
+        for change in changes {
+            if session_model(&mut stmt, &change.id)?.as_ref() == Some(&change.after) {
+                undo.push(SessionChange {
+                    id: change.id.clone(),
+                    before: change.after.clone(),
+                    after: change.before.clone(),
+                });
+            }
+        }
+        Ok(undo)
+    };
+    read().map_err(|error| format!("读取待撤销会话失败：{error}"))
+}
+
+/// 事务内比较原值，防止覆盖切换之后已被修改的会话。恢复时允许某条记录未应用过。
+pub(crate) fn apply_changes(
+    config: &Path,
+    changes: &[SessionChange],
+    rollback: bool,
+) -> Result<usize, String> {
+    if changes.is_empty() {
         return Ok(0);
     }
-    let db = db_path(config_path);
-    let mut conn = rusqlite::Connection::open(&db)
-        .map_err(|e| format!("打开会话数据库失败：{e}"))?;
-    let tx = conn
-        .transaction()
-        .map_err(|e| format!("开启事务失败：{e}"))?;
+    let update = || -> Result<usize, String> {
+        let mut conn = rusqlite::Connection::open_with_flags(
+            db_path(config),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .map_err(|error| error.to_string())?;
+        conn.pragma_update(None, "foreign_keys", true)
+            .map_err(|error| error.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let changed = {
+            let mut read = tx.prepare(READ_MODEL).map_err(|error| error.to_string())?;
+            let mut write = tx.prepare(
+                "UPDATE threads SET model_provider = ?2, model = ?3, reasoning_effort = ?4 WHERE id = ?1",
+            ).map_err(|error| error.to_string())?;
+            let mut changed = 0;
+            for change in changes {
+                let (before, after) = if rollback {
+                    (&change.after, &change.before)
+                } else {
+                    (&change.before, &change.after)
+                };
+                let current =
+                    session_model(&mut read, &change.id).map_err(|error| error.to_string())?;
+                if rollback && current.as_ref() == Some(after) {
+                    continue;
+                }
+                if current.as_ref() != Some(before) {
+                    return Err(format!("会话 {} 的模型设置已变化", change.id));
+                }
+                changed += write
+                    .execute(rusqlite::params![
+                        change.id,
+                        after.provider,
+                        after.model,
+                        after.effort
+                    ])
+                    .map_err(|error| error.to_string())?;
+            }
+            changed
+        };
+        tx.commit()
+            .map_err(|error| format!("提交会话迁移失败：{error}"))?;
+        Ok(changed)
+    };
+    update().map_err(|error| format!("更新会话失败：{error}"))
+}
 
-    let placeholders = ids
-        .iter()
-        .map(|_| "?")
-        .collect::<Vec<_>>()
-        .join(",");
-    // 只动 provider 或 model 任一项与目标不一致的会话；两者都一致才跳过。
-    let sql = format!(
-        "UPDATE threads SET model_provider = ?1, model = ?2 \
-          WHERE id IN ({placeholders}) \
-            AND (LOWER(COALESCE(model_provider, '')) <> LOWER(?1) OR COALESCE(model, '') <> ?2)"
-    );
-    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 2);
-    let provider = target_provider.to_string();
-    let model = target_model.to_string();
-    params.push(&provider);
-    params.push(&model);
-    for id in ids {
-        params.push(id);
-    }
-    let changed = tx
-        .execute(&sql, params.as_slice())
-        .map_err(|e| format!("更新会话失败：{e}"))?;
-    tx.commit().map_err(|e| format!("提交会话迁移失败：{e}"))?;
-    Ok(changed)
+#[cfg(test)]
+pub fn migrate(
+    config: &Path,
+    provider: &str,
+    model: &str,
+    ids: &[String],
+) -> Result<usize, String> {
+    let changes = plan_migration(
+        config,
+        ids,
+        &ModelFields {
+            provider: Some(provider.to_string()),
+            model: Some(model.to_string()),
+            effort: None,
+        },
+    )?;
+    apply_changes(config, &changes, false)
 }
 
 #[cfg(test)]
@@ -212,6 +447,85 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn filters_and_paginates_all_unarchived_sessions_before_limit() {
+        let (dir, config) = temp_config();
+        seed(&config);
+        let conn = rusqlite::Connection::open(db_path(&config)).unwrap();
+        conn.execute_batch(
+            "WITH RECURSIVE numbers(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM numbers WHERE i < 5100)
+             INSERT INTO threads (id, title, first_user_message, model_provider, archived, updated_at, cwd)
+             SELECT 'bulk-' || i, 'newer', '', 'ACC', 0, 1000 + i, 'C:/work/current/' FROM numbers;
+             INSERT INTO threads (id, title, first_user_message, model_provider, archived, updated_at, cwd)
+             VALUES ('older', '', 'find old project', 'custom', 0, 1, 'D:/work/ancient/');",
+        ).unwrap();
+        let options = session_options(&config).unwrap();
+        assert_eq!(options.total, 5103);
+        assert!(options.projects.contains(&"ancient".into()));
+        let older = session_page(&config, "CUSTOM", "ancient", "old project", 0).unwrap();
+        assert_eq!(older.matched, 1);
+        assert_eq!(older.rows[0].id, "older");
+        assert_eq!(
+            session_page(&config, "ACC", "ancient", "", 0)
+                .unwrap()
+                .matched,
+            0
+        );
+        let page = session_page(&config, "acc", "current", "", 600).unwrap();
+        assert_eq!((page.matched, page.index, page.rows.len()), (5100, 509, 10));
+        let ids = ["older".to_string(), "a".into(), "c".into()]
+            .into_iter()
+            .collect();
+        let filtered = matching_selection(&config, &ids, "custom", "ancient", "").unwrap();
+        assert_eq!(filtered, ["older".to_string()].into_iter().collect());
+        let current = matching_selection(&config, &ids, "", "", "").unwrap();
+        assert_eq!(current.len(), 2);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reversible_migration_sets_effort_even_when_model_matches() {
+        let (dir, config) = temp_config();
+        seed(&config);
+        let target = ModelFields {
+            provider: Some("deepseek".to_string()),
+            model: Some("deepseek-flash".to_string()),
+            effort: Some("low".to_string()),
+        };
+        let changes = plan_migration(&config, &["b".into(), "c".into()], &target).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].id, "b");
+        assert_eq!(changes[0].before.effort, None);
+        assert_eq!(apply_changes(&config, &changes, false).unwrap(), 1);
+        assert_eq!(
+            plan_migration(&config, &["b".into()], &target)
+                .unwrap()
+                .len(),
+            0
+        );
+        let undo = plan_undo(&config, &changes).unwrap();
+        assert_eq!(apply_changes(&config, &undo, false).unwrap(), 1);
+        let conn = rusqlite::Connection::open(db_path(&config)).unwrap();
+        let mut stmt = conn.prepare(READ_MODEL).unwrap();
+        assert!(session_model(&mut stmt, "b")
+            .unwrap()
+            .unwrap()
+            .effort
+            .is_none());
+        assert_eq!(
+            session_model(&mut stmt, "a")
+                .unwrap()
+                .unwrap()
+                .provider
+                .as_deref(),
+            Some("acc")
+        );
+        drop(stmt);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

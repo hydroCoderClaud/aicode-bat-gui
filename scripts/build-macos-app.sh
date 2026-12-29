@@ -49,7 +49,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --sign - "$APP_DIR" >/dev/null 2>&1 || true
+codesign --force --sign - "$APP_DIR"
 
 if [ "${1:-}" = "--no-install" ]; then
     echo "已生成：$APP_DIR"

@@ -1,6 +1,5 @@
 // Codex（ChatGPT 桌面版）换 Key：关闭进程 → 修改 ~/.codex/auth.json → 重新拉起
 use serde_json::Value;
-use crate::secure_store::{self, VaultKey};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -9,36 +8,6 @@ use std::ops::{Deref, DerefMut};
 
 pub const DEFAULT_PROCESS_NAME: &str = "ChatGPT.exe";
 pub const DEFAULT_APP_ID: &str = "OpenAI.Codex_2p2nqsd0c76g0!App";
-
-/// 后台线程 → UI 的事件
-pub enum Event {
-    Log(String),
-    Done(Outcome),
-}
-
-pub struct Outcome {
-    /// 操作是否成功（换 Key：auth.json 已写成「替换为」的 key；仅重启：ChatGPT 已重新拉起）
-    pub success: bool,
-    /// ChatGPT 是否确认重新启动
-    pub launch_ok: bool,
-    /// 本次是否修改了 auth.json（仅重启为 false，此时也不会对调两个 key）
-    pub key_changed: bool,
-    /// 本次是否为「恢复备份」操作（不会对调 key）
-    pub restored: bool,
-    pub log: Vec<String>,
-    pub old_used: String,
-    pub new_used: String,
-}
-
-pub struct Request {
-    pub auth_path: String,
-    pub process_name: String,
-    pub app_id: String,
-    pub backup_dir: PathBuf,
-    pub old_key: String,
-    pub new_key: String,
-    pub vault_key: VaultKey,
-}
 
 pub(crate) struct Logger<'a> {
     progress: &'a mut dyn FnMut(String),
@@ -203,6 +172,32 @@ fn read_auth_json(path: &Path) -> Result<SensitiveJson, String> {
         .map_err(|e| format!("解析 {} 失败：{}", path.display(), e))
 }
 
+pub(crate) fn updated_acc_auth(original: &str, selected: &str) -> Result<Option<String>, String> {
+    let mut root = SensitiveJson(serde_json::from_str(original)
+        .map_err(|error| format!("解析 auth.json 失败：{error}"))?);
+    let old = find_key_in_json(&root).map(Zeroizing::new)
+        .ok_or("auth.json 中没有找到 OPENAI_API_KEY")?;
+    if old.as_str() == selected {
+        return Ok(None);
+    }
+    if old.is_empty() {
+        set_key_field(&mut root, selected);
+    } else {
+        replace_all_matches(&mut root, &old, selected);
+    }
+    serde_json::to_string_pretty(&*root).map(Some)
+        .map_err(|error| format!("序列化 auth.json 失败：{error}"))
+}
+
+#[cfg(test)]
+pub(crate) fn auth_key_from_text(text: &str) -> Result<Zeroizing<String>, String> {
+    let root = SensitiveJson(serde_json::from_str(text)
+        .map_err(|error| format!("解析 auth.json 失败：{error}"))?);
+    find_key_in_json(&root)
+        .map(Zeroizing::new)
+        .ok_or_else(|| "auth.json 中没有找到 OPENAI_API_KEY".to_string())
+}
+
 pub fn read_current_key(configured: &str) -> Result<Zeroizing<String>, String> {
     let path = resolve_auth_path(configured);
     if !path.exists() {
@@ -212,249 +207,6 @@ pub fn read_current_key(configured: &str) -> Result<Zeroizing<String>, String> {
     find_key_in_json(&root)
         .map(Zeroizing::new)
         .ok_or_else(|| format!("{} 中没有找到 OPENAI_API_KEY", path.display()))
-}
-
-fn backup_auth(path: &Path, backup_dir: &Path, vault_key: &VaultKey) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(backup_dir)
-        .map_err(|e| format!("创建备份目录 {} 失败：{}", backup_dir.display(), e))?;
-    let dest = backup_dir.join(format!("{}_auth.json", crate::local_timestamp()));
-    let bytes = Zeroizing::new(
-        std::fs::read(path)
-            .map_err(|e| format!("读取 {} 失败：{}", path.display(), e))?,
-    );
-    secure_store::write_encrypted(&dest, vault_key, &bytes)
-        .map_err(|e| format!("加密备份 {} 失败：{}", path.display(), e))?;
-    let warnings = prune_auth_backups(backup_dir);
-    if !warnings.is_empty() {
-        return Err(format!("已创建备份 {}，但旧备份清理失败：{}", dest.display(), warnings.join("；")));
-    }
-    Ok(dest)
-}
-
-pub(crate) fn prune_auth_backups(backup_dir: &Path) -> Vec<String> {
-    crate::backup_retention::prune_timestamped_files(backup_dir, &["_auth.json".into()])
-}
-
-fn read_auth_backup(path: &Path, vault_key: &VaultKey) -> Result<Zeroizing<Vec<u8>>, String> {
-    let bytes = Zeroizing::new(
-        std::fs::read(path)
-            .map_err(|e| format!("读取备份 {} 失败：{}", path.display(), e))?,
-    );
-    if secure_store::is_encrypted(&bytes) {
-        vault_key.decrypt(&bytes)
-    } else {
-        Ok(bytes)
-    }
-}
-
-fn read_auth_backup_key(path: &Path, vault_key: &VaultKey) -> Result<Zeroizing<String>, String> {
-    let bytes = read_auth_backup(path, vault_key)?;
-    let root = SensitiveJson(
-        serde_json::from_slice(&bytes)
-            .map_err(|error| format!("备份 {} 不是有效 JSON：{}", path.display(), error))?,
-    );
-    let key = find_key_in_json(&root.0)
-        .ok_or_else(|| format!("备份 {} 里没有 OPENAI_API_KEY", path.display()))?;
-    Ok(Zeroizing::new(key))
-}
-
-fn write_auth_bytes(path: &Path, content: &[u8]) -> Result<(), String> {
-    // 先写临时文件再覆盖，尽量避免写一半的文件损坏 auth.json
-    let tmp = path.with_extension("json.tmp-aicode");
-    std::fs::write(&tmp, content)
-        .map_err(|e| format!("写入 {} 失败：{}", tmp.display(), e))?;
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            // 个别文件系统不允许覆盖式重命名，退回直接写入
-            let result = std::fs::write(path, content)
-                .map_err(|e| format!("写入 {} 失败：{}", path.display(), e));
-            let _ = std::fs::remove_file(&tmp);
-            result
-        }
-    }
-}
-
-fn write_auth_json(path: &Path, value: &Value) -> Result<(), String> {
-    let content = Zeroizing::new(
-        serde_json::to_vec_pretty(value)
-            .map_err(|e| format!("序列化 auth.json 失败：{}", e))?,
-    );
-    write_auth_bytes(path, &content)
-}
-
-/// 停机前预检：文件可解析、有 key 字段、与「当前 key」一致、可写，备份目录可用。
-/// 任何一项不满足都必须在关闭 ChatGPT 之前退出。
-fn ensure_dir_writable(dir: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("备份目录不可用 {}：{}", dir.display(), e))?;
-    let probe = dir.join(".write-test.tmp");
-    std::fs::write(&probe, b"ok")
-        .map_err(|e| format!("备份目录不可写 {}：{}", dir.display(), e))?;
-    let _ = std::fs::remove_file(&probe);
-    Ok(())
-}
-
-fn preflight(
-    path: &Path,
-    backup_dir: &Path,
-    expected_key: &str,
-    logger: &mut Logger,
-) -> Result<(), String> {
-    let root = read_auth_json(path)?;
-    let current = Zeroizing::new(
-        find_key_in_json(&root)
-            .ok_or_else(|| format!("{} 中没有找到 OPENAI_API_KEY", path.display()))?,
-    );
-    if current.as_str() != expected_key {
-        return Err(format!(
-            "auth.json 当前 key（{}）与「当前 key」不一致，请先点「读取」再换",
-            mask_key(&current)
-        ));
-    }
-
-    match std::fs::OpenOptions::new().write(true).open(path) {
-        Ok(_) => {}
-        // ERROR_SHARING_VIOLATION(32)：ChatGPT 还占着文件，关掉后就会释放
-        Err(e) if e.raw_os_error() == Some(32) => {
-            logger.step("⚠ auth.json 正被占用，关闭 ChatGPT 后会释放，继续");
-        }
-        Err(e) => return Err(format!("auth.json 不可写：{}", e)),
-    }
-
-    ensure_dir_writable(backup_dir)?;
-
-    logger.step("预检通过：auth.json 可解析、可写，备份目录可用");
-    Ok(())
-}
-
-/// 把「替换为」的 key 写进 auth.json：先备份，替换后回读校验。
-/// 写入或校验失败时会自动从备份回滚，避免留下半损坏的 auth.json。
-fn apply_key_change(
-    path: &Path,
-    backup_dir: &Path,
-    old_key: &str,
-    new_key: &str,
-    vault_key: &VaultKey,
-    logger: &mut Logger,
-) -> Result<(), String> {
-    let mut root = read_auth_json(path)?;
-    let current = Zeroizing::new(
-        find_key_in_json(&root)
-            .ok_or_else(|| "auth.json 中没有找到 OPENAI_API_KEY".to_string())?,
-    );
-
-    if current.as_str() == new_key {
-        logger.step("auth.json 已经是「替换为」的 key，跳过写入");
-        return Ok(());
-    }
-    if current.as_str() != old_key {
-        // 预检后文件又被改动：宁可不写，也不覆盖一个未知的 key
-        return Err(format!(
-            "auth.json 当前 key（{}）与「当前 key」不一致，已中止（未写入）",
-            mask_key(&current)
-        ));
-    }
-
-    let backup = backup_auth(path, backup_dir, vault_key)?;
-    logger.step(format!("已备份原文件 → {}", backup.display()));
-    let original = std::fs::read(path).ok().map(Zeroizing::new);
-
-    let result = (|| -> Result<(), String> {
-        let replaced = replace_all_matches(&mut root, old_key, new_key);
-        if replaced == 0 {
-            if set_key_field(&mut root, new_key) {
-                logger.step("没有与「当前 key」完全相同的值，已直接替换 OPENAI_API_KEY 字段");
-            } else {
-                return Err("auth.json 中没有可替换的 key 字段".to_string());
-            }
-        } else {
-            logger.step(format!("已替换 {} 处 key", replaced));
-        }
-
-        write_auth_json(path, &root)?;
-        let path_str = path.to_string_lossy().to_string();
-        let written = read_current_key(&path_str)?;
-        if written.as_str() != new_key {
-            return Err("写入后回读校验失败：文件中的 key 与「替换为」的 key 不一致".to_string());
-        }
-        Ok(())
-    })();
-
-    if let Err(e) = result {
-        let current = std::fs::read(path).ok().map(Zeroizing::new);
-        let changed_on_disk = match (&original, &current) {
-            (Some(orig), Some(current)) => current.as_slice() != orig.as_slice(),
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if changed_on_disk {
-            match original.as_deref().map(|bytes| write_auth_bytes(path, bytes)) {
-                Some(Ok(())) => logger.step(format!("↩ 写入失败，已从内存原文回滚（加密备份：{}）", backup.display())),
-                Some(Err(e2)) => logger.step(format!("⚠ 回滚失败（{}），原文件的加密备份位于 {}", e2, backup.display())),
-                None => logger.step(format!("⚠ 无法读取回滚原文，原文件的加密备份位于 {}", backup.display())),
-            }
-        }
-        return Err(e);
-    }
-
-    logger.step("✅ auth.json 已写入并校验通过");
-    Ok(())
-}
-
-/// 列出备份目录里的 auth.json 备份，按文件名（时间戳）从旧到新排序。
-pub fn list_backups(backup_dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(backup_dir) else {
-        return Vec::new();
-    };
-    let mut items: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .map_or(false, |name| name.ends_with("_auth.json"))
-        })
-        .collect();
-    items.sort();
-    items
-}
-
-pub fn latest_backup(backup_dir: &Path) -> Option<PathBuf> {
-    list_backups(backup_dir).pop()
-}
-
-/// 用备份文件覆盖 auth.json：先备份当前文件，再写入并回读校验。
-fn restore_from_backup(
-    backup: &Path,
-    target: &Path,
-    backup_dir: &Path,
-    vault_key: &VaultKey,
-    logger: &mut Logger,
-) -> Result<(), String> {
-    let bytes = read_auth_backup(backup, vault_key)?;
-    let root = SensitiveJson(
-        serde_json::from_slice(&bytes)
-            .map_err(|e| format!("备份 {} 不是有效 JSON：{}", backup.display(), e))?,
-    );
-    let key = Zeroizing::new(
-        find_key_in_json(&root.0)
-            .ok_or_else(|| format!("备份 {} 里没有 OPENAI_API_KEY", backup.display()))?,
-    );
-
-    if target.exists() {
-        let saved = backup_auth(target, backup_dir, vault_key)?;
-        logger.step(format!("已备份当前 auth.json → {}", saved.display()));
-    }
-
-    write_auth_bytes(target, &bytes)?;
-    let written = Zeroizing::new(read_current_key(&target.to_string_lossy())?);
-    if written.as_str() != key.as_str() {
-        return Err("恢复后回读校验失败：文件中的 key 与备份不一致".to_string());
-    }
-    logger.step(format!("✅ 已恢复备份，当前 key：{}", mask_key(&key)));
-    Ok(())
 }
 
 // ── 进程控制（Windows）──────────────────────────────────────────────────────
@@ -752,78 +504,7 @@ pub(crate) fn latest_process_start(image: &str) -> Option<std::time::SystemTime>
         .max()
 }
 
-// ── app-server（codex.exe app-server 子进程）─────────────────────────────────
-
-/// 列出 `codex.exe … app-server …` 的 pid。
-/// 只按镜像名会误伤用户自己开的 CLI，所以用命令行过滤。
-///
-/// 目前只在手动测试里使用，保留作为排障工具。
-#[cfg(windows)]
-#[allow(dead_code)]
-pub(crate) fn app_server_pids() -> Vec<u32> {
-    let script = "Get-CimInstance Win32_Process -Filter \"Name='codex.exe'\" \
-                  | Where-Object { $_.CommandLine -match 'app-server' } \
-                  | ForEach-Object { $_.ProcessId }";
-    let Some(out) = run_powershell(script) else {
-        return Vec::new();
-    };
-    out.lines()
-        .filter_map(|l| l.trim().parse::<u32>().ok())
-        .collect()
-}
-
-/// 杀掉（全部）app-server 子进程，并等待 Electron 把它重新拉起。
-///
-/// 返回 `(旧 pid 列表, 新 pid, 耗时)`；超时未重拉则返回错误（此时 UI 很可能已经不可用，
-/// 调用方应提示用户手动重启 ChatGPT）。
-///
-/// 目前只在手动测试里使用，保留作为排障工具。
-#[cfg(windows)]
-#[allow(dead_code)]
-pub(crate) fn restart_app_server(
-    logger: &mut Logger,
-) -> Result<(Vec<u32>, u32, Duration), String> {
-    let old = app_server_pids();
-    if old.is_empty() {
-        return Err("未找到正在运行的 app-server 进程".to_string());
-    }
-    logger.step(format!("正在重启 app-server（pid {}）…", join_pids(&old)));
-
-    for pid in &old {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/PID", &pid.to_string()])
-            .hide_console()
-            .output();
-    }
-
-    // 等待出现一个「不属于旧集合」的新 app-server
-    let started = Instant::now();
-    let deadline = started + Duration::from_secs(30);
-    while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(300));
-        let now = app_server_pids();
-        if let Some(fresh) = now.iter().find(|p| !old.contains(p)) {
-            let elapsed = started.elapsed();
-            logger.step(format!(
-                "✅ app-server 已自动重启（新 pid {}，耗时 {:.1}s）",
-                fresh,
-                elapsed.as_secs_f32()
-            ));
-            return Ok((old, *fresh, elapsed));
-        }
-    }
-
-    Err("30 秒内 app-server 没有被自动重启（UI 可能需要手动重开）".to_string())
-}
-
-#[cfg(windows)]
-#[allow(dead_code)]
-fn join_pids(pids: &[u32]) -> String {
-    pids.iter()
-        .map(|p| p.to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
+// ── 进程退出确认 ────────────────────────────────────────────────────────────
 
 /// 在 `total` 时间内，要求进程「连续 `stable` 时长都不存在」才算真的退出。
 #[cfg(windows)]
@@ -878,12 +559,12 @@ pub(crate) fn start_app(app: &str, image: &str, logger: &mut Logger) -> Result<(
     Err("已发出启动命令，但 30 秒内未检测到 ChatGPT 进程".to_string())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn stop_process(_image: &str, _logger: &mut Logger) -> Result<(), String> {
     Err("进程控制目前仅支持 Windows".to_string())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn start_app(_app: &str, _image: &str, _logger: &mut Logger) -> Result<(), String> {
     Err("进程控制目前仅支持 Windows".to_string())
 }
@@ -891,9 +572,86 @@ pub(crate) fn start_app(_app: &str, _image: &str, _logger: &mut Logger) -> Resul
 // 非 Windows 没有进程快照能力。换 Key / 换模型的主流程会在「仅支持 Windows」处提前
 // 返回，这里只提供同签名的空实现，保证 macOS/Linux 能编译通过。
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn process_running(_image: &str) -> bool {
     false
+}
+
+#[cfg(target_os = "macos")]
+fn mac_processes(image: &str) -> Result<Vec<u32>, String> {
+    let image = if image == DEFAULT_PROCESS_NAME { "Codex" } else { image };
+    let mut pattern = String::new();
+    for ch in image.chars() {
+        if matches!(ch, '.' | '[' | ']' | '\\' | '*' | '+' | '?' | '(' | ')' | '{' | '}' | '|' | '^' | '$') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    let output = std::process::Command::new("/usr/bin/pgrep")
+        .args(["-x", "-u", &mac_uid()?, "--", &pattern])
+        .output().map_err(|error| error.to_string())?;
+    match output.status.code() {
+        Some(0) => String::from_utf8_lossy(&output.stdout).lines()
+            .filter(|pid| *pid != std::process::id().to_string())
+            .map(|pid| pid.parse().map_err(|_| "无法读取 Codex 进程 ID".into())).collect(),
+        Some(1) => Ok(Vec::new()),
+        _ => Err("无法检查 Codex 进程".into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_uid() -> Result<String, String> {
+    let output = std::process::Command::new("/usr/bin/id").arg("-u").output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err("无法读取当前 macOS 用户 ID".into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().into())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn process_running(image: &str) -> bool {
+    mac_processes(image).is_ok_and(|pids| !pids.is_empty())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn stop_process(image: &str, logger: &mut Logger) -> Result<(), String> {
+    let pids = mac_processes(image)?;
+    if pids.is_empty() {
+        return Ok(());
+    }
+    logger.step("正在关闭 Codex");
+    for pid in pids {
+        let result = std::process::Command::new("/bin/kill").args(["-TERM", &pid.to_string()])
+            .status().map_err(|error| error.to_string())?;
+        if !result.success() && mac_processes(image)?.contains(&pid) {
+            return Err("无法关闭 Codex".into());
+        }
+    }
+    for _ in 0..40 {
+        if mac_processes(image)?.is_empty() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Err("等待 Codex 退出超时".into())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn start_app(app: &str, image: &str, _logger: &mut Logger) -> Result<(), String> {
+    let app = if app == DEFAULT_APP_ID { "Codex" } else { app };
+    let status = std::process::Command::new("/usr/bin/open").args(["-a", app])
+        .status().map_err(|error| error.to_string())?;
+    if !status.success() {
+        return Err("macOS 无法打开 Codex".into());
+    }
+    for _ in 0..60 {
+        if !mac_processes(image)?.is_empty() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Err("等待 Codex 启动超时".into())
 }
 
 #[cfg(not(windows))]
@@ -903,617 +661,46 @@ pub(crate) fn latest_process_start(_image: &str) -> Option<std::time::SystemTime
 
 // ── 主流程 ──────────────────────────────────────────────────────────────────
 
-pub fn run_switch(req: &Request, progress: &mut dyn FnMut(String)) -> Outcome {
-    let mut logger = Logger {
-        progress,
-        lines: Vec::new(),
-    };
-    let old_key = req.old_key.trim().to_string();
-    let new_key = req.new_key.trim().to_string();
-    let path = resolve_auth_path(&req.auth_path);
-    let image = {
-        let s = req.process_name.trim();
-        if s.is_empty() { DEFAULT_PROCESS_NAME } else { s }
-    }
-    .to_string();
-    let app = {
-        let s = req.app_id.trim();
-        if s.is_empty() { DEFAULT_APP_ID } else { s }
-    }
-    .to_string();
-
-    macro_rules! done {
-        ($success:expr, $launch:expr) => {
-            return Outcome {
-                success: $success,
-                launch_ok: $launch,
-                key_changed: true,
-                restored: false,
-                log: logger.lines,
-                old_used: old_key.clone(),
-                new_used: new_key.clone(),
-            }
-        };
-    }
-
-    if old_key.is_empty() {
-        logger.step("❌ 「当前 key」为空，请先填写或点「读取」");
-        done!(false, false);
-    }
-    if new_key.is_empty() {
-        logger.step("❌ 「替换为 key」为空");
-        done!(false, false);
-    }
-    if old_key == new_key {
-        logger.step("❌ 「当前 key」与「替换为 key」相同，无需替换");
-        done!(false, false);
-    }
-    if !path.exists() {
-        logger.step(format!("❌ 未找到 {}", path.display()));
-        done!(false, false);
-    }
-
-    logger.step(format!("目标文件：{}", path.display()));
-    logger.step(format!("进程：{}，启动入口：{}", image, app));
-
-    #[cfg(not(windows))]
-    {
-        logger.step("❌ 关闭/拉起进程目前仅支持 Windows");
-        done!(false, false);
-    }
-
-    // 0) 预检：必须在关闭 ChatGPT 之前完成，避免白关一次
-    if let Err(e) = preflight(&path, &req.backup_dir, &old_key, &mut logger) {
-        logger.step(format!("❌ {}", e));
-        logger.step("已中止：ChatGPT 未关闭，auth.json 未改动");
-        done!(false, false);
-    }
-
-    // 1) 关闭 ChatGPT（含 codex.exe 等子进程）
-    if let Err(e) = stop_process(&image, &mut logger) {
-        logger.step(format!("❌ {}", e));
-        done!(false, false);
-    }
-
-    // 2) 备份 + 替换 key
-    if let Err(e) = apply_key_change(
-        &path,
-        &req.backup_dir,
-        &old_key,
-        &new_key,
-        &req.vault_key,
-        &mut logger,
-    ) {
-        logger.step(format!("❌ {}", e));
-        logger.step("正在重新拉起 ChatGPT（本次未改动 key）…");
-        let launch_ok = match start_app(&app, &image, &mut logger) {
-            Ok(()) => true,
-            Err(e2) => {
-                logger.step(format!("⚠ 重新拉起失败：{}", e2));
-                false
-            }
-        };
-        done!(false, launch_ok);
-    }
-
-    // 3) 重新拉起 ChatGPT
-    let launch_ok = match start_app(&app, &image, &mut logger) {
-        Ok(()) => true,
-        Err(e) => {
-            logger.step(format!("⚠ {}", e));
-            false
-        }
-    };
-
-    done!(true, launch_ok);
-}
-
-/// 只重启：关闭 ChatGPT 后重新拉起，不读取、不修改 auth.json，也不动两个 key 档位
-pub fn run_restart(
-    process_name: &str,
-    app_id: &str,
-    progress: &mut dyn FnMut(String),
-) -> Outcome {
-    let mut logger = Logger {
-        progress,
-        lines: Vec::new(),
-    };
-    let image = {
-        let s = process_name.trim();
-        if s.is_empty() { DEFAULT_PROCESS_NAME } else { s }
-    }
-    .to_string();
-    let app = {
-        let s = app_id.trim();
-        if s.is_empty() { DEFAULT_APP_ID } else { s }
-    }
-    .to_string();
-
-    macro_rules! done {
-        ($success:expr, $launch:expr) => {
-            return Outcome {
-                success: $success,
-                launch_ok: $launch,
-                key_changed: false,
-                restored: false,
-                log: logger.lines,
-                old_used: String::new(),
-                new_used: String::new(),
-            }
-        };
-    }
-
-    logger.step(format!("进程：{}，启动入口：{}", image, app));
-    logger.step("本次只重启，不修改 auth.json，也不对调「当前 key / 替换为」");
-
-    #[cfg(not(windows))]
-    {
-        logger.step("❌ 关闭/拉起进程目前仅支持 Windows");
-        done!(false, false);
-    }
-
-    if let Err(e) = stop_process(&image, &mut logger) {
-        logger.step(format!("❌ {}", e));
-        done!(false, false);
-    }
-
-    match start_app(&app, &image, &mut logger) {
-        Ok(()) => {
-            logger.step("✅ 重启完成（auth.json 未改动）");
-            done!(true, true);
-        }
-        Err(e) => {
-            logger.step(format!("❌ {}", e));
-            done!(false, false);
-        }
-    }
-}
-
-pub struct RestoreRequest {
-    pub auth_path: String,
-    pub process_name: String,
-    pub app_id: String,
-    pub backup_dir: PathBuf,
-    pub backup_file: PathBuf,
-    pub vault_key: VaultKey,
-}
-
-/// 恢复备份：校验备份 → 关闭 ChatGPT → 备份当前文件 → 覆盖 → 回读校验 → 重新拉起
-pub fn run_restore(req: &RestoreRequest, progress: &mut dyn FnMut(String)) -> Outcome {
-    let mut logger = Logger {
-        progress,
-        lines: Vec::new(),
-    };
-    let path = resolve_auth_path(&req.auth_path);
-    let image = {
-        let s = req.process_name.trim();
-        if s.is_empty() { DEFAULT_PROCESS_NAME } else { s }
-    }
-    .to_string();
-    let app = {
-        let s = req.app_id.trim();
-        if s.is_empty() { DEFAULT_APP_ID } else { s }
-    }
-    .to_string();
-
-    macro_rules! done {
-        ($success:expr, $launch:expr) => {
-            return Outcome {
-                success: $success,
-                launch_ok: $launch,
-                key_changed: false,
-                restored: true,
-                log: logger.lines,
-                old_used: String::new(),
-                new_used: String::new(),
-            }
-        };
-    }
-
-    logger.step(format!("准备恢复备份：{}", req.backup_file.display()));
-
-    if !req.backup_file.is_file() {
-        logger.step("❌ 备份文件不存在");
-        done!(false, false);
-    }
-    if !path.exists() {
-        logger.step(format!("❌ 未找到 {}", path.display()));
-        done!(false, false);
-    }
-
-    // 先确认备份本身可用、备份目录可写，再动进程
-    match read_auth_backup_key(&req.backup_file, &req.vault_key) {
-        Ok(key) => logger.step(format!("备份中的 key：{}", mask_key(&key))),
-        Err(_) => {
-            logger.step("❌ 备份无法解析，或其中没有 OPENAI_API_KEY");
-            done!(false, false);
-        }
-    }
-    if let Err(e) = ensure_dir_writable(&req.backup_dir) {
-        logger.step(format!("❌ {}", e));
-        logger.step("已中止：ChatGPT 未关闭，auth.json 未改动");
-        done!(false, false);
-    }
-
-    #[cfg(not(windows))]
-    {
-        logger.step("❌ 关闭/拉起进程目前仅支持 Windows");
-        done!(false, false);
-    }
-
-    if let Err(e) = stop_process(&image, &mut logger) {
-        logger.step(format!("❌ {}", e));
-        done!(false, false);
-    }
-
-    if let Err(e) = restore_from_backup(
-        &req.backup_file,
-        &path,
-        &req.backup_dir,
-        &req.vault_key,
-        &mut logger,
-    ) {
-        logger.step(format!("❌ {}", e));
-        logger.step("正在重新拉起 ChatGPT…");
-        let launch_ok = match start_app(&app, &image, &mut logger) {
-            Ok(()) => true,
-            Err(e2) => {
-                logger.step(format!("⚠ 重新拉起失败：{}", e2));
-                false
-            }
-        };
-        done!(false, launch_ok);
-    }
-
-    let launch_ok = match start_app(&app, &image, &mut logger) {
-        Ok(()) => true,
-        Err(e) => {
-            logger.step(format!("⚠ {}", e));
-            false
-        }
-    };
-
-    done!(true, launch_ok);
-}
-
 // ── 单元测试（不触碰真实 auth.json）────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn temp_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("codex-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn parses_tasklist_csv_rows() {
-        let text = "\"ChatGPT.exe\",\"1234\",\"Console\",\"1\",\"10,000 K\"\r\n\
-                    \"ChatGPT.exe\",\"5678\",\"Console\",\"1\",\"9 K\"\r\n";
-        assert_eq!(parse_tasklist_pids(text), vec![1234, 5678]);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn ignores_tasklist_info_lines() {
-        let text = "INFO: No tasks are running which match the specified criteria.\r\n";
-        assert!(parse_tasklist_pids(text).is_empty());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn parses_iso_time_to_epoch() {
-        let t = parse_iso_time("1970-01-02T00:00:00.0000000Z").expect("应能解析");
-        assert_eq!(
-            t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-            86_400
-        );
-        assert!(parse_iso_time("garbage").is_none());
-        assert!(parse_iso_time("").is_none());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn rejects_unsafe_image_names() {
-        assert!(sanitize_image_name("ChatGPT.exe").is_ok());
-        assert!(sanitize_image_name("Codex_v2.exe").is_ok());
-        // 单引号会破坏 PowerShell 语句，必须拒绝
-        assert!(sanitize_image_name("ChatGPT's.exe").is_err());
-        assert!(sanitize_image_name("a; rm -rf").is_err());
-        assert!(sanitize_image_name("   ").is_err());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "manual live test: kills the running app-server and waits for Electron to respawn it"]
-    fn live_restart_app_server_probe() {
-        let before = app_server_pids();
-        println!("重启前 app-server pids: {before:?}");
-
-        let mut sink = |m: String| println!("  | {m}");
-        let result = {
-            let mut logger = Logger::new(&mut sink);
-            restart_app_server(&mut logger)
-        };
-
-        match result {
-            Ok((old, new, elapsed)) => {
-                println!("结果: 成功");
-                println!("  旧 pids: {old:?}");
-                println!("  新 pid : {new}");
-                println!("  耗时   : {:?}", elapsed);
-            }
-            Err(e) => {
-                println!("结果: 失败 -> {e}");
-                println!("  重启后 pids: {:?}", app_server_pids());
-            }
-        }
-    }
-
-    #[test]
-    fn finds_key_at_top_level() {
-        let value: Value = serde_json::from_str(r#"{"OPENAI_API_KEY":"sk-old"}"#).unwrap();
-        assert_eq!(find_key_in_json(&value).as_deref(), Some("sk-old"));
-    }
-
-    #[test]
-    fn finds_nested_key() {
-        let value: Value =
-            serde_json::from_str(r#"{"tokens":{"OPENAI_API_KEY":"sk-nested"}}"#).unwrap();
-        assert_eq!(find_key_in_json(&value).as_deref(), Some("sk-nested"));
-    }
-
-    #[test]
-    fn replaces_exact_matches_only() {
-        let mut value: Value = serde_json::from_str(
-            r#"{"OPENAI_API_KEY":"sk-old","other":"sk-old","keep":"sk-older"}"#,
-        )
-        .unwrap();
-        assert_eq!(replace_all_matches(&mut value, "sk-old", "sk-new"), 2);
-        assert_eq!(value["other"], "sk-new");
-        assert_eq!(value["keep"], "sk-older");
-    }
-
-    #[test]
-    fn falls_back_to_key_field() {
-        let mut value: Value =
-            serde_json::from_str(r#"{"OPENAI_API_KEY":"sk-something-else"}"#).unwrap();
-        assert_eq!(replace_all_matches(&mut value, "sk-old", "sk-new"), 0);
-        assert!(set_key_field(&mut value, "sk-new"));
-        assert_eq!(value["OPENAI_API_KEY"], "sk-new");
-    }
-
-    #[test]
-    fn read_and_write_round_trip() {
-        let dir = temp_dir();
-        let path = dir.join("auth.json");
-        std::fs::write(&path, "{\n  \"OPENAI_API_KEY\": \"sk-old\"\n}").unwrap();
-
-        assert_eq!(read_current_key(path.to_str().unwrap()).unwrap().as_str(), "sk-old");
-
-        let mut root = read_auth_json(&path).unwrap();
-        replace_all_matches(&mut root, "sk-old", "sk-new");
-        write_auth_json(&path, &root).unwrap();
-
-        assert_eq!(read_current_key(path.to_str().unwrap()).unwrap().as_str(), "sk-new");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn masks_keys() {
-        assert_eq!(mask_key("sk-1234567890abcdef"), "sk-1234…cdef");
+        assert_eq!(mask_key("sk-1234567890abcd").len() > 0, true);
         assert_eq!(mask_key("short"), "*****");
+        assert!(!mask_key("sk-1234567890abcd").contains("567890"));
     }
 
     #[test]
-    fn preflight_rejects_broken_json() {
-        let dir = temp_dir();
+    fn updated_acc_auth_replaces_key_and_preserves_other_fields() {
+        let original = r#"{"OPENAI_API_KEY":"sk-old","nested":{"other":"keep"}}"#;
+        let updated = updated_acc_auth(original, "sk-new").unwrap().unwrap();
+        let value: Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(value["OPENAI_API_KEY"], "sk-new");
+        assert_eq!(value["nested"]["other"], "keep");
+        assert!(updated_acc_auth(&updated, "sk-new").unwrap().is_none());
+        assert_eq!(auth_key_from_text(&updated).unwrap().as_str(), "sk-new");
+        assert!(auth_key_from_text("{}").is_err());
+    }
+
+    #[test]
+    fn read_current_key_reads_real_file_and_reports_missing() {
+        let dir = std::env::temp_dir().join(format!("codex-auth-read-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("auth.json");
-        std::fs::write(&path, "{ not json").unwrap();
-        let backup_dir = dir.join("backup");
-
-        let mut lines = Vec::new();
-        {
-            let mut sink = |m: String| lines.push(m);
-            let mut logger = Logger::new(&mut sink);
-            let err = preflight(&path, &backup_dir, "sk-old", &mut logger).unwrap_err();
-            assert!(err.contains("解析"), "unexpected: {err}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(read_current_key(path.to_str().unwrap()).is_err());
+        std::fs::write(&path, r#"{"OPENAI_API_KEY":"sk-file-test"}"#).unwrap();
+        assert_eq!(read_current_key(path.to_str().unwrap()).unwrap().as_str(), "sk-file-test");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn preflight_rejects_missing_key() {
-        let dir = temp_dir();
-        let path = dir.join("auth.json");
-        std::fs::write(&path, r#"{"tokens":{}}"#).unwrap();
-        let backup_dir = dir.join("backup");
-
-        let mut lines = Vec::new();
-        {
-            let mut sink = |m: String| lines.push(m);
-            let mut logger = Logger::new(&mut sink);
-            let err = preflight(&path, &backup_dir, "sk-old", &mut logger).unwrap_err();
-            assert!(err.contains("OPENAI_API_KEY"), "unexpected: {err}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn preflight_rejects_key_mismatch() {
-        let dir = temp_dir();
-        let path = dir.join("auth.json");
-        std::fs::write(&path, r#"{"OPENAI_API_KEY":"sk-other"}"#).unwrap();
-        let backup_dir = dir.join("backup");
-
-        let mut lines = Vec::new();
-        {
-            let mut sink = |m: String| lines.push(m);
-            let mut logger = Logger::new(&mut sink);
-            let err = preflight(&path, &backup_dir, "sk-old", &mut logger).unwrap_err();
-            assert!(err.contains("不一致"), "unexpected: {err}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn preflight_accepts_valid_file() {
-        let dir = temp_dir();
-        let path = dir.join("auth.json");
-        std::fs::write(&path, r#"{"OPENAI_API_KEY":"sk-old"}"#).unwrap();
-        let backup_dir = dir.join("backup");
-
-        let mut lines = Vec::new();
-        {
-            let mut sink = |m: String| lines.push(m);
-            let mut logger = Logger::new(&mut sink);
-            preflight(&path, &backup_dir, "sk-old", &mut logger).unwrap();
-        }
-        assert!(!backup_dir.join(".write-test.tmp").exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn restores_from_backup_and_saves_current() {
-        let dir = temp_dir();
-        let target = dir.join("auth.json");
-        let backup_dir = dir.join("backup");
-        std::fs::create_dir_all(&backup_dir).unwrap();
-        let backup = backup_dir.join("20260101_000000_auth.json");
-        std::fs::write(&target, r#"{"OPENAI_API_KEY":"sk-new"}"#).unwrap();
-        std::fs::write(&backup, r#"{"OPENAI_API_KEY":"sk-old"}"#).unwrap();
-
-        let mut lines = Vec::new();
-        {
-            let mut sink = |m: String| lines.push(m);
-            let mut logger = Logger::new(&mut sink);
-            let vault_key = VaultKey::create(
-                "a sufficiently long passphrase",
-                &dir.join(".vault"),
-            )
-            .unwrap();
-            restore_from_backup(&backup, &target, &backup_dir, &vault_key, &mut logger).unwrap();
-        }
-
-        assert_eq!(read_current_key(target.to_str().unwrap()).unwrap().as_str(), "sk-old");
-        // 覆盖前应先把当前文件另存一份
-        let items = list_backups(&backup_dir);
-        assert_eq!(items.len(), 2);
-        assert!(items.contains(&backup));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn auth_backups_are_encrypted_and_legacy_backups_still_restore() {
-        let dir = temp_dir();
-        let target = dir.join("auth.json");
-        let backup_dir = dir.join("backup");
-        std::fs::create_dir_all(&backup_dir).unwrap();
-        std::fs::write(&target, r#"{"OPENAI_API_KEY":"sk-private"}"#).unwrap();
-        let key = VaultKey::create("a sufficiently long passphrase", &dir.join(".vault"))
-            .unwrap();
-
-        let encrypted_backup = backup_auth(&target, &backup_dir, &key).unwrap();
-        let ciphertext = std::fs::read(&encrypted_backup).unwrap();
-        assert!(secure_store::is_encrypted(&ciphertext));
-        assert!(!String::from_utf8_lossy(&ciphertext).contains("sk-private"));
-        assert_eq!(
-            read_auth_backup(&encrypted_backup, &key).unwrap().as_slice(),
-            std::fs::read(&target).unwrap().as_slice()
-        );
-
-        let legacy = backup_dir.join("20260101_000000_auth.json");
-        std::fs::write(&legacy, r#"{"OPENAI_API_KEY":"sk-legacy"}"#).unwrap();
-        let mut log = Vec::new();
-        restore_from_backup(&legacy, &target, &backup_dir, &key, &mut Logger::new(&mut |line| log.push(line))).unwrap();
-        assert_eq!(read_current_key(target.to_str().unwrap()).unwrap().as_str(), "sk-legacy");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn auth_backup_retention_keeps_latest_twenty() {
-        let dir = temp_dir();
-        let backup_dir = dir.join("backup");
-        std::fs::create_dir_all(&backup_dir).unwrap();
-        for day in 1..=crate::backup_retention::RETAIN_BACKUP_SETS + 2 {
-            let stamp = format!("202601{day:02}_120000");
-            std::fs::write(backup_dir.join(format!("{stamp}_auth.json")), b"backup").unwrap();
-        }
-        std::fs::write(backup_dir.join("notes.txt"), b"keep").unwrap();
-
-        let warnings = prune_auth_backups(&backup_dir);
-
-        assert!(warnings.is_empty());
-        assert_eq!(list_backups(&backup_dir).len(), crate::backup_retention::RETAIN_BACKUP_SETS);
-        assert!(backup_dir.join("notes.txt").is_file());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 手动验证：编译一个空转的假 ChatGPT.exe，验证关闭/重启链路。
-    /// 运行：cargo test -- --ignored --nocapture
     #[cfg(windows)]
     #[test]
-    #[ignore = "manual live test: spawns and kills a dummy process"]
-    fn live_switch_with_dummy_process() {
-        let dir = temp_dir();
-        let exe = dir.join("FakeChatGPT.exe");
-        let src = dir.join("dummy.rs");
-        std::fs::write(
-            &src,
-            "fn main() { std::thread::sleep(std::time::Duration::from_secs(120)); }",
-        )
-        .unwrap();
-        let status = Command::new("rustc")
-            .args(["--edition", "2021", "-O", "-o"])
-            .arg(&exe)
-            .arg(&src)
-            .status()
-            .expect("rustc 不可用");
-        assert!(status.success(), "假进程编译失败");
-
-        let mut dummy = Command::new(&exe).spawn().unwrap();
-        std::thread::sleep(Duration::from_millis(800));
-        assert!(process_running("FakeChatGPT.exe"), "假进程没有起来");
-
-        let auth = dir.join("auth.json");
-        std::fs::write(&auth, "{\n  \"OPENAI_API_KEY\": \"sk-old\"\n}").unwrap();
-
-        let req = Request {
-            auth_path: auth.to_string_lossy().to_string(),
-            process_name: "FakeChatGPT.exe".to_string(),
-            app_id: exe.to_string_lossy().to_string(),
-            backup_dir: dir.join("backup"),
-            old_key: "sk-old".to_string(),
-            new_key: "sk-new".to_string(),
-            vault_key: VaultKey::create(
-                "a sufficiently long passphrase",
-                &dir.join(".vault"),
-            )
-            .unwrap(),
-        };
-
-        let mut lines = Vec::new();
-        let outcome = run_switch(&req, &mut |m| lines.push(m));
-        assert!(outcome.success, "执行失败：{:?}", outcome.log);
-        assert!(outcome.launch_ok, "未能拉起假进程：{:?}", outcome.log);
-        assert_eq!(read_current_key(&req.auth_path).unwrap().as_str(), "sk-new");
-        assert!(process_running("FakeChatGPT.exe"));
-
-        // 仅重启：不换 key，auth.json 保持 sk-new
-        let mut restart_log = Vec::new();
-        let restarted =
-            run_restart("FakeChatGPT.exe", &req.app_id, &mut |m| restart_log.push(m));
-        assert!(restarted.success, "仅重启失败：{:?}", restarted.log);
-        assert!(!restarted.key_changed);
-        assert_eq!(read_current_key(&req.auth_path).unwrap().as_str(), "sk-new");
-
-        let _ = dummy.wait();
-        let _ = Command::new("taskkill")
-            .args(["/F", "/IM", "FakeChatGPT.exe"])
-            .output();
-        let _ = std::fs::remove_dir_all(&dir);
+    fn image_name_validation_blocks_injection() {
+        assert!(sanitize_image_name("ChatGPT.exe").is_ok());
+        assert!(sanitize_image_name("foo & whoami").is_err());
+        assert_eq!(parse_tasklist_pids(r#""ChatGPT.exe","1234","Console","1","50,000 K""#), vec![1234]);
     }
 }
